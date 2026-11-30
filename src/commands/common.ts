@@ -1,8 +1,8 @@
 import { Command, Option } from "commander";
 
+import { requireSession, type AuthSession } from "../auth-session.js";
 import {
   loadConfig,
-  requireAuthenticated,
   resolveActiveEnv,
   type EnvName,
   type ResolvedEnv,
@@ -27,7 +27,7 @@ export interface PaginationOptions {
 export interface CommandContext {
   globals: GlobalFlags;
   env: ResolvedEnv;
-  cookies: Record<string, string>;
+  auth: AuthSession;
   user?: string;
   accountId?: string;
   accountName: string;
@@ -71,14 +71,16 @@ export function paginationQuery(options: PaginationOptions): Query {
 export function resolveCommandContext(command: Command): CommandContext {
   const globals = command.optsWithGlobals<GlobalFlags>();
   const cfg = loadConfig();
+  // A tenant pinned for this call (--account-id/--account-name/EVO_VOICE_ACCOUNT)
+  // is already overlaid on env.profile by the pre-action hook.
   const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-  const profile = requireAuthenticated(env);
+  const profile = requireSession(env, globals);
   return {
     globals,
     env,
-    cookies: profile.cookies,
+    auth: profile.auth,
     user: profile.user,
-    accountId: globals.accountId ?? env.profile.accountId,
+    accountId: env.profile.accountId,
     accountName: env.profile.accountName ?? "(unknown account)",
   };
 }
@@ -87,7 +89,7 @@ export function requireAccountId(context: CommandContext): string {
   if (context.accountId) return context.accountId;
   throw new CliError(
     EXIT.USAGE,
-    "No account id resolved; set --account-id or run `evov account use <nameOrId>` first.",
+    "No tenant selected. Pass --account-name \"<name>\" (or --account-id) on the command, or run `evov account use <nameOrId>` first.",
   );
 }
 
@@ -122,7 +124,7 @@ export async function executeRead<T = unknown>(
   printBanner(context.env, context.globals, context.user);
   const response = await ssFetch<T>("GET", path, {
     baseUrl: context.env.profile.baseUrl,
-    cookies: context.cookies,
+    auth: context.auth,
     query,
   });
   emit(options.transform ? options.transform(response.data) : response.data, {
@@ -153,7 +155,7 @@ export async function executeJsonWrite<T = unknown>(
     throw new CliError(EXIT.USAGE, `Refusing to ${request.summary} on staging without --force.`);
   }
 
-  const result = await executeWrite<T>(context.env, context.cookies, request, context.globals);
+  const result = await executeWrite<T>(context.env, context.auth, request, context.globals);
   if (options.emitResult !== false) emit(result ?? { ok: true }, context.globals);
   return result;
 }

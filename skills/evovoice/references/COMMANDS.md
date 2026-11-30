@@ -19,8 +19,8 @@ Available on every subcommand.
 | `-v, --verbose`            | Verbose progress to stderr                                             |
 | `--quiet`                  | Suppress the env/account banner on stderr                              |
 | `--env <name>`             | One-call env override (`prod` or `staging`)                            |
-| `--account-id <id>`        | One-call override by id; a different tenant is refused while the idle guard is enabled |
-| `--account-name <name>`    | (Reserved — name overrides require `evov account use`; see SKILL)      |
+| `--account-id <id>`        | Pin the tenant for this call by id: skips the idle tenant check, never changes the saved tenant |
+| `--account-name <name>`    | Pin the tenant for this call by exact (case-insensitive) name; same semantics as `--account-id` |
 
 ## Response shapes
 
@@ -36,17 +36,20 @@ Available on every subcommand.
 ## auth
 
 ```
-evov auth login   [--env prod|staging] [--user <email>] [--password <pw|->]
+evov auth login   [--env prod|staging] [--user <email>] [--password <->]
+                  [--mode cookie|basic] [--no-save-password]
                   [--account-id <id> | --account-name <name>] [--no-input]
 evov auth status  [--env prod|staging]
-evov auth whoami  [--env prod|staging]
+evov auth whoami  [--env prod|staging] [--account-name <name>]
 evov auth logout  [--env prod|staging]
 ```
 
-- `login` POSTs `/auth/credentials` with `{provider:"credentials", userName, password, rememberMe:true}`, captures `ss-id`/`ss-pid` cookies, hits `/auth/status` to determine accessible accounts, prompts for account if >1 and not specified, persists, and confirms the tenant selected during login.
-- `status` calls `/auth/status` with stored cookies; emits `{authenticated, env, user, accountId, accountName, availableAccounts}`. Exit 4 if session expired.
-- `whoami` is a no-API-call snapshot of the persisted profile plus `tenantGuard` status. It does not extend tenant activity.
-- `logout` clears stored cookies for the env (default: active env).
+- `login` is run by the human in their own terminal (hidden password prompt; `--user` defaults to the saved user). Cookie mode POSTs `/auth/credentials` (`rememberMe:true`) and stores the `ss-id`/`ss-pid` cookies; basic mode POSTs `/auth/basic` with `Authorization: Basic` and stores no cookies. The password goes to the OS credential store (service `evo-voice-cli`, entry `<env>:<user>`) unless `--no-save-password`; basic mode requires it saved (or `EVO_VOICE_PASSWORD`). The accessible account list is cached for pinned-tenant lookups. **Never fails because several accounts are accessible:** an explicit `--account-*` selects and confirms that tenant; otherwise the previous active tenant is kept if still accessible, the only account is picked if there is one, else none is selected. Emits `{authenticated, env, user, authMode, passwordSaved, account, tenantSource, accountCount, next}`. `--password <pw>` still works but leaks into shell history and process lists; prefer the prompt, `--password -` (stdin) or `EVO_VOICE_PASSWORD`.
+- Requests in cookie mode: a 401 triggers a `/auth/status` probe. Live session → the 401 was a permission refusal → exit 6. Dead session → sign in again with the saved password, save the new cookies, resend once (stderr note). No saved password, or it was rejected → exit 4.
+- Requests in basic mode: `Authorization: Basic` on every request; session cookies the server returns are kept in memory for the process only. On a 401 the CLI opens a session via `/auth/basic` (some endpoints don't apply Basic auth) and resends once; a further 401 is exit 6; a rejected password is exit 4.
+- `status` checks the session (renewing it if needed); emits `{authenticated, env, user, authMode, passwordSaved, passwordFromEnv, renewed, accountId, accountName, accountCount}`. Exit 4 if it can't be made valid.
+- `whoami` is a no-API-call snapshot of the persisted profile plus `tenantGuard` status (`authMode`, `pinnedBy`) and `policy` (read-only, require-tenant, lock, approval in effect for this process). With `--account-name`/`--account-id` it shows what that pin resolves to. It does not extend tenant activity.
+- `logout` clears stored cookies and the saved password for the env (default: active env).
 
 ## env
 
@@ -129,7 +132,7 @@ evov session delete --start-date-time <iso> --end-date-time <iso>
 | `--sort-field <f>`            | `sortField`                   |
 | `--sort-order asc|desc`       | `sortOrder=Ascend|Descend`    |
 
-Account is always passed as `accountIds=<active>` unless overridden by `--account-id`.
+Account is always passed as `accountIds=<tenant>`: the pinned tenant (`--account-name`/`--account-id`/`EVO_VOICE_ACCOUNT`) if given, else the saved active tenant.
 
 ### `session patch` body
 
@@ -141,7 +144,7 @@ Fields supported by `PatchSession`:
 
 ### `session delete`
 
-Bulk-only by design (the underlying DTO `DeleteSessions` has no single-id variant). Requires `--start-date-time` + `--end-date-time` (ISO8601). The active account is used unless `--account-id` overrides. Staging needs `--force`; prod goes through the two-phase gate.
+Bulk-only by design (the underlying DTO `DeleteSessions` has no single-id variant). Requires `--start-date-time` + `--end-date-time` (ISO8601). The active account is used unless a tenant is pinned with `--account-name`/`--account-id`. Staging needs `--force`; prod goes through the two-phase gate.
 
 Examples:
 ```bash
@@ -309,16 +312,19 @@ Low-level escape hatch for internal callback routes and newly deployed endpoints
 ## confirm
 
 ```
-evov confirm <token>
+evov confirm <token> [--approval <ref>]
 ```
 
-Executes a stored phase-1 write request. Token is single-use, 5-min TTL. The pending request is bound to the env it was created against — switching env between phase 1 and phase 2 does not redirect the call.
+Executes a stored phase-1 write request. Token is single-use, 5-min TTL, and claimed atomically, so two concurrent `confirm`s of one token can't both run. The pending request is bound to the env it was created against — switching env between phase 1 and phase 2 does not redirect the call. `--approval` (default: `EVO_VOICE_APPROVAL`, then the approval recorded at phase 1) names what authorised the write in the audit log. Refused with exit 15 in read-only mode; under `EVO_VOICE_LOCK`, refused for a token from another env or tenant.
 
 | Failure                  | Exit | Fix                                  |
 |--------------------------|------|--------------------------------------|
-| Unknown token            | 4    | Re-run the original command          |
-| Expired token            | 4    | Re-run the original command          |
-| Already consumed         | 4    | Re-run the original command          |
+| Unknown token            | 14   | Re-run the original command          |
+| Expired token            | 14   | Re-run the original command          |
+| Already consumed         | 14   | Re-run the original command          |
+| Read-only process        | 15   | Don't write; describe the change instead |
+
+A token created under a pinned tenant (`--account-name`/`--account-id`/`EVO_VOICE_ACCOUNT`) executes against that tenant without the saved-tenant idle check; the token itself binds env + account.
 
 ## whoami / schema / exit-codes
 
@@ -335,7 +341,16 @@ evov exit-codes --json           # exit-code map
 | `EVO_VOICE_CONFIG_DIR`   | Override config dir (default `~/.config/evo-voice`)                |
 | `EVO_VOICE_CACHE_DIR`    | Override cache dir for `pending.json` (default `~/.cache/evo-voice`)|
 | `EVO_VOICE_USER`         | Default `--user` for `auth login`                                  |
-| `EVO_VOICE_PASSWORD`     | Default `--password` for `auth login`                              |
+| `EVO_VOICE_PASSWORD`     | Password for `auth login`, session renewal and basic mode; wins over the OS credential store (ignored if `EVO_VOICE_USER` names another user) |
+| `EVO_VOICE_ACCOUNT`      | Pin the tenant (name or id) for every command in this process; `--account-id`/`--account-name` win unless `EVO_VOICE_LOCK` is set |
+| `EVO_VOICE_KEYRING`      | `off` disables the OS credential store (CI, gateways). On Linux the store is the Secret Service only; `keyutils` opts into the kernel keyring (cleared on reboot, expires after idle days) |
+| `EVO_VOICE_<ENV>_USER`, `EVO_VOICE_<ENV>_PASSWORD`, `EVO_VOICE_<ENV>_PASSWORD_FILE` | Per-env credentials (`PROD`, `STAGING`) for unattended hosts. With a user and password present no `auth login` is needed: the first command signs in and saves the session for the next. `EVO_VOICE_PASSWORD_FILE` is the any-env file form. These win over a saved login for a different user |
+| `EVO_VOICE_ENV`          | Env for this process (`prod`/`staging`) instead of the saved active env; `--env` still overrides unless locked |
+| `EVO_VOICE_READ_ONLY`    | `1`: refuse every write (exit 15) before anything is sent or a confirm token is created; `--dry-run` still works |
+| `EVO_VOICE_REQUIRE_TENANT` | `1`: every account-scoped command must pin its tenant; unpinned commands fail with exit 2 instead of the exit-13 confirmation prompt |
+| `EVO_VOICE_LOCK`         | `1`: fix the env to `EVO_VOICE_ENV` (required) and the tenant to `EVO_VOICE_ACCOUNT` (if set). Conflicting `--env`/`--account-*` and `env use`, `account use/confirm/guard`, `auth login/logout` are refused |
+| `EVO_VOICE_APPROVAL`     | Reference recorded with every write (e.g. `ticket:EVO-123`); also shown in phase-1 output and `whoami` |
+| `EVO_VOICE_AUDIT_LOG`    | Audit log path (default `audit.jsonl` in the cache dir). One JSON line per executed write: env, user, tenant, method, path, query, body keys + sha256, summary, approval, token, outcome |
 | `EVO_VOICE_NO_BANNER`    | Set to `1` to suppress the env/account banner globally             |
 | `EVO_VOICE_TENANT_IDLE_MINUTES` | Override tenant idle timeout with 1..1440, 0, or `off`     |
 | `EVO_VOICE_SMOKE_ACCOUNT` | Staging account used by `npm run test:staging-flow`                |
@@ -343,7 +358,7 @@ evov exit-codes --json           # exit-code map
 
 Exit 12 indicates a concurrent resource change or failed post-write state verification. For targeted flow edits, refetch and produce a new preview; do not retry the stale pending action.
 
-Exit 13 emits `{requiresTenantConfirmation:true, account, env, reason, ...}`. Ask the user which tenant they intend and wait for their next response. Only then run `account confirm <exact-name-or-id>` and retry the blocked command. Context-management and explicitly local flow operations remain available while locked.
+Exit 13 emits `{requiresTenantConfirmation:true, account, env, reason, instruction, delegatedInstruction}`. If the task already names its tenant, re-run the command pinned (`--account-name "<tenant>"`). Otherwise ask the user which tenant they intend and wait for their next response; only then run `account confirm <exact-name-or-id>` and retry the blocked command. Context-management and explicitly local flow operations remain available while locked. A pinned command never exits 13.
 
 ## Coverage matrix
 

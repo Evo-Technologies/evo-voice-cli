@@ -103,6 +103,59 @@ describe("flow logic", () => {
     ]));
     expect(logic.stats).toMatchObject({ nodes: 3, transitions: 3, subflows: 1, unreachableNodes: 0 });
   });
+
+  it("follows transitions nested inside list and struct parameters for reachability", () => {
+    const flow = sampleFlow();
+    const nodes = flow.nodes as Array<Record<string, unknown>>;
+    // start's only top-level transitions now point at the exit; "dial" is reachable
+    // solely through a transition nested in a prompt-style list parameter.
+    (nodes[0].parameters as Record<string, unknown>).Yes = parameter("p-yes", "Transition", "Escalate");
+    (nodes[0].parameters as Record<string, unknown>).Choices = {
+      id: "p-choices",
+      type: "List",
+      source: "Value",
+      value: {},
+      listParameters: [
+        {
+          Digit: parameter("p-choice-digit", "String", "1"),
+          Selected: parameter("p-choice-selected", "Transition", "dial"),
+        },
+      ],
+    };
+    (nodes[0].parameters as Record<string, unknown>).Fallback = {
+      id: "p-fallback",
+      type: "Struct",
+      source: "Value",
+      value: {},
+      structParameters: {
+        Timeout: parameter("p-fallback-timeout", "Transition", "subflow"),
+      },
+    };
+
+    const logic = buildFlowLogic(flow) as { stats: Record<string, number>; nodes: Array<Record<string, unknown>> };
+    expect(logic.stats.unreachableNodes).toBe(0);
+    const start = logic.nodes[0] as { transitions: Array<Record<string, unknown>> };
+    expect(start.transitions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ on: "Choices.listParameters.0.Selected", target: "dial", kind: "node" }),
+      expect.objectContaining({ on: "Fallback.structParameters.Timeout", target: "subflow", kind: "node" }),
+    ]));
+  });
+
+  it("does not let duplicate value ids affect reachability", () => {
+    const flow = sampleFlow();
+    const nodes = flow.nodes as Array<Record<string, unknown>>;
+    // give the dial node a parameter whose value id collides with one on start
+    (nodes[1].parameters as Record<string, unknown>).ApiKey = parameter("p-secret", "String", "other");
+    const logic = buildFlowLogic(flow) as { stats: Record<string, number> };
+    expect(logic.stats.unreachableNodes).toBe(0);
+    const validation = validateFlowStructure(flow);
+    expect(validation.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "DUPLICATE_VALUE_ID" }),
+    ]));
+    expect(validation.warnings).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "UNREACHABLE_NODES" }),
+    ]));
+  });
 });
 
 describe("flow validation", () => {
@@ -173,6 +226,39 @@ describe("targeted flow editing", () => {
     expect(result.patch.nodes).toHaveLength(2);
     const dial = (result.flow.nodes as Array<Record<string, unknown>>)[1];
     expect(((dial.parameters as Record<string, Record<string, unknown>>).Done.value)).toEqual({});
+  });
+
+  it("blocks removal of a node targeted only by a nested transition", () => {
+    const flow = sampleFlow();
+    const nodes = flow.nodes as Array<Record<string, unknown>>;
+    // retarget the only top-level inbound transition away, then point a nested one at subflow
+    (nodes[1].parameters as Record<string, unknown>).Done = parameter("p-done", "Transition", "Escalate");
+    (nodes[1].parameters as Record<string, unknown>).Choices = {
+      id: "p-choices",
+      type: "List",
+      source: "Value",
+      value: {},
+      listParameters: [{ Selected: parameter("p-choice-selected", "Transition", "subflow") }],
+    };
+    expect(() => applyFlowEdits(flow, [{ op: "remove-node", node: "subflow" }]))
+      .toThrow(/transition.*still target/i);
+  });
+
+  it("separates errors introduced by an edit from pre-existing flow errors", () => {
+    const flow = sampleFlow();
+    const nodes = flow.nodes as Array<Record<string, unknown>>;
+    // pre-existing corruption: duplicate value id on an untouched node
+    (nodes[2].parameters as Record<string, unknown>).ApiKey = parameter("p-secret", "String", "twin");
+
+    const clean = applyFlowEdits(flow, [{ op: "set", node: "dial", parameter: "TimeoutInSeconds", value: 45 }]);
+    expect(clean.validation.valid).toBe(false);
+    expect(clean.newErrors).toEqual([]);
+    expect(clean.preexistingErrors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "DUPLICATE_VALUE_ID" }),
+    ]));
+
+    const breaking = applyFlowEdits(flow, [{ op: "connect", node: "dial", transition: "Done", target: "subflow" }, { op: "remove-node", node: "subflow", disconnectIncoming: true }]);
+    expect(breaking.newErrors.length + breaking.preexistingErrors.length).toBeGreaterThanOrEqual(breaking.validation.errors.length);
   });
 
   it("generates missing node and value ids when adding a node", () => {

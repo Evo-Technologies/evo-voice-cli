@@ -67,17 +67,17 @@ describe("pending actions store", () => {
     }
   });
 
-  it("rejects an unknown token with EXIT.AUTH", () => {
+  it("rejects an unknown token with EXIT.CONFIRM_TOKEN_INVALID (not an auth error)", () => {
     expect(() => getPending("nope")).toThrowError(
-      expect.objectContaining({ code: EXIT.AUTH, message: expect.stringContaining("Unknown token") }),
+      expect.objectContaining({ code: EXIT.CONFIRM_TOKEN_INVALID, message: expect.stringContaining("Unknown confirm token") }),
     );
   });
 
-  it("rejects an expired token with EXIT.AUTH", () => {
+  it("rejects an expired token with EXIT.CONFIRM_TOKEN_INVALID", () => {
     const a = newAction({ expiresAt: new Date(Date.now() - 1000).toISOString() });
     recordPending(a);
     expect(() => getPending(a.token)).toThrowError(
-      expect.objectContaining({ code: EXIT.AUTH, message: expect.stringContaining("expired") }),
+      expect.objectContaining({ code: EXIT.CONFIRM_TOKEN_INVALID, message: expect.stringContaining("expired") }),
     );
   });
 
@@ -86,7 +86,7 @@ describe("pending actions store", () => {
     recordPending(a);
     consumePending(a.token);
     expect(() => getPending(a.token)).toThrowError(
-      expect.objectContaining({ code: EXIT.AUTH, message: expect.stringContaining("already consumed") }),
+      expect.objectContaining({ code: EXIT.CONFIRM_TOKEN_INVALID, message: expect.stringContaining("already used") }),
     );
   });
 

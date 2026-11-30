@@ -31,6 +31,10 @@ evov auth login
 evov whoami
 ```
 
+`auth login` asks for your email and password in the terminal. It saves the password in Windows Credential Manager (or your Mac's Keychain), so when your session expires the CLI quietly signs you in again. You should rarely need to log in twice. You don't have to choose an account to log in; pick one afterwards with `evov account use "<name>"`.
+
+If Claude ever asks you to log in, run `evov auth login` yourself in a normal terminal window. Never paste your password into the chat. If a command says your session is still valid but you're "not authorized", logging in again won't fix it: your login doesn't have access to that account or feature.
+
 `whoami` shows which environment and account you're pointed at. **Always check the banner** — every command prints the current environment and account on the first line (red = production, yellow = staging).
 
 Switch to production only when you need it:

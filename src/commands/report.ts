@@ -145,7 +145,7 @@ export function buildReportCommand(): Command {
       printBanner(context.env, context.globals, context.user);
       const result = await ssDownload(route, {
         baseUrl: context.env.profile.baseUrl,
-        cookies: context.cookies,
+        auth: context.auth,
       });
       writeBinaryOut(context.globals.out, result.data, context.globals);
     });

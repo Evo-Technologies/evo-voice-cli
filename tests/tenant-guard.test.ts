@@ -8,9 +8,11 @@ import { buildProgram } from "../src/cli.js";
 import {
   ENV_DEFAULTS,
   getPending,
+  getPinnedTenant,
   loadConfig,
   recordPending,
   saveConfig,
+  setPinnedTenant,
   type ConfigFile,
   type PendingAction,
 } from "../src/config.js";
@@ -44,6 +46,8 @@ afterEach(() => {
   delete process.env.EVO_VOICE_CACHE_DIR;
   delete process.env.EVO_VOICE_NO_BANNER;
   delete process.env.EVO_VOICE_TENANT_IDLE_MINUTES;
+  delete process.env.EVO_VOICE_ACCOUNT;
+  setPinnedTenant(undefined);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   vi.unstubAllGlobals();
 });
@@ -66,6 +70,24 @@ function seed(lastActivityAt?: string): ConfigFile {
   };
   saveConfig(cfg);
   return cfg;
+}
+
+function seedWithAccounts(lastActivityAt?: string): ConfigFile {
+  const cfg = seed(lastActivityAt);
+  cfg.envs.staging = {
+    ...cfg.envs.staging!,
+    accounts: [
+      { id: "acc-1", name: "Acme Training" },
+      { id: "acc-2", name: "Beta Corp" },
+    ],
+    accountsFetchedAt: new Date().toISOString(),
+  };
+  saveConfig(cfg);
+  return cfg;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
 async function run(args: string[]): Promise<void> {
@@ -145,11 +167,79 @@ describe("tenant idle guard", () => {
     expect(profile.lastTenantActivityAt).toBeUndefined();
   });
 
-  it("refuses cross-tenant one-call account overrides while enabled", async () => {
-    seed(new Date().toISOString());
-    await expect(run(["flow", "list", "--account-id", "acc-2", "--quiet"]))
-      .rejects.toMatchObject({ code: EXIT.TENANT_CONFIRMATION_REQUIRED });
+  it("lets a pinned tenant skip the idle guard without touching the saved tenant", async () => {
+    const stale = new Date(Date.now() - 16 * 60_000).toISOString();
+    seedWithAccounts(stale);
+    fetchMock.mockImplementation(async () => jsonResponse({ items: [{ id: "s1" }] }));
+
+    await run(["session", "list", "--account-name", "beta corp", "--quiet"]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1); // cached account list: no /auth/status call
+    const url = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(url.pathname).toBe("/sessions");
+    expect(url.searchParams.get("accountIds")).toBe("acc-2");
+    const saved = loadConfig().envs.staging!;
+    expect(saved.accountId).toBe("acc-1");
+    expect(saved.lastTenantActivityAt).toBe(stale);
+    expect(getPinnedTenant()).toMatchObject({ accountId: "acc-2", accountName: "Beta Corp", source: "--account-name" });
+  });
+
+  it("pins from --account-id and from EVO_VOICE_ACCOUNT", async () => {
+    seedWithAccounts(new Date(Date.now() - 16 * 60_000).toISOString());
+    fetchMock.mockImplementation(async () => jsonResponse({ items: [{ id: "s1" }] }));
+
+    await run(["session", "list", "--account-id", "acc-2", "--quiet"]);
+    expect(new URL(String(fetchMock.mock.calls[0][0])).searchParams.get("accountIds")).toBe("acc-2");
+
+    process.env.EVO_VOICE_ACCOUNT = "Beta Corp";
+    await run(["session", "list", "--quiet"]);
+    expect(new URL(String(fetchMock.mock.calls[1][0])).searchParams.get("accountIds")).toBe("acc-2");
+    expect(getPinnedTenant()?.source).toBe("EVO_VOICE_ACCOUNT");
+  });
+
+  it("still guards the saved tenant when nothing is pinned", async () => {
+    seedWithAccounts(new Date(Date.now() - 16 * 60_000).toISOString());
+    await expect(run(["session", "list", "--quiet"])).rejects.toMatchObject({ code: EXIT.TENANT_CONFIRMATION_REQUIRED });
     expect(fetchMock).not.toHaveBeenCalled();
+    const output = stdoutSpy.mock.calls.map((call: unknown[]) => String(call[0])).join("");
+    expect(output).toContain("delegatedInstruction");
+  });
+
+  it("refetches the account list on a cache miss and rejects unknown tenants", async () => {
+    seed(new Date().toISOString()); // no cached accounts
+    fetchMock.mockImplementation(async () => jsonResponse({
+      isAuthenticated: true,
+      accountIds: ["acc-1", "acc-2"],
+      accountNames: ["Acme Training", "Beta Corp"],
+    }));
+
+    await expect(run(["session", "list", "--account-name", "Beta", "--quiet"]))
+      .rejects.toMatchObject({ code: EXIT.USAGE, message: expect.stringContaining("Beta Corp") });
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/auth/status");
+    expect(loadConfig().envs.staging!.accounts).toHaveLength(2); // cache filled for next time
+  });
+
+  it("confirms a pinned production write without re-confirming the saved tenant", async () => {
+    const cfg = seedWithAccounts(new Date().toISOString());
+    cfg.envs.prod = {
+      ...cfg.envs.staging!,
+      baseUrl: ENV_DEFAULTS.prod.baseUrl,
+      lastTenantActivityAt: new Date(Date.now() - 16 * 60_000).toISOString(), // saved tenant is idle
+    };
+    cfg.activeEnv = "prod";
+    saveConfig(cfg);
+
+    fs.writeFileSync(path.join(tmpRoot, "patch.json"), JSON.stringify({ description: "Updated" }));
+    await expect(run(["flow", "patch", "flow-1", "-f", path.join(tmpRoot, "patch.json"), "--account-name", "Beta Corp", "--quiet"]))
+      .rejects.toMatchObject({ code: EXIT.CONFIRMATION_REQUIRED });
+    const phase1 = JSON.parse(stdoutSpy.mock.calls.map((call: unknown[]) => String(call[0])).join("").trim().split("\n").pop()!);
+    expect(phase1.account).toEqual({ id: "acc-2", name: "Beta Corp" });
+    expect(getPending(phase1.token).pinned).toBe(true);
+
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }));
+    await run(["confirm", phase1.token, "--quiet"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(loadConfig().envs.prod!.accountId).toBe("acc-1");
   });
 
   it("does not consume a production token when tenant confirmation expires before phase two", async () => {

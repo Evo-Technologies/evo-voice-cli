@@ -1,11 +1,40 @@
 import { CliError, EXIT, type ExitCode } from "./exit-codes.js";
-import type { EnvProfile } from "./config.js";
+import { assertWritable } from "./policy.js";
 
 const VERSION = "0.2.0";
 
+const SIGN_IN_PATHS = new Set(["/auth/credentials", "/auth/basic"]);
+
+/**
+ * Credentials for a command's requests (implemented by AuthSession). The HTTP
+ * layer asks it for headers and, on a 401, what the 401 means.
+ */
+export interface RequestAuth {
+  headers(): Record<string, string>;
+  /** Receives Set-Cookie values from every response (sessions kept in memory). */
+  absorbCookies?(cookies: Record<string, string>): void;
+  /** Make sure a server session exists before calling endpoints that only read cookies (/auth/status). */
+  ensureSession?(): Promise<void>;
+  /** Called before every request; signs in up front when there's a password but no session yet. */
+  prepare?(): Promise<void>;
+  /**
+   * "retry": credentials were renewed, send the request again.
+   * "denied": the session is valid and the server refused permission.
+   * Throws CliError(EXIT.AUTH) when the session is gone and cannot be renewed.
+   */
+  onUnauthorized(): Promise<"retry" | "denied">;
+  /** e.g. "staging session for mike@evo.tech", used in error messages. */
+  describe(): string;
+}
+
 export interface SsFetchOptions {
   baseUrl: string;
+  /** Session-aware credentials with 401 diagnosis and renewal (normal commands). */
+  auth?: RequestAuth;
+  /** Raw cookies, no 401 handling (login and recovery probes). */
   cookies?: Record<string, string>;
+  /** Raw extra headers, no 401 handling. */
+  headers?: Record<string, string>;
   query?: Record<string, string | number | boolean | string[] | undefined>;
   body?: unknown;
   retry?: boolean;
@@ -79,7 +108,7 @@ export function planRequest(
   };
 }
 
-function cookieHeader(cookies?: Record<string, string>): string | undefined {
+export function cookieHeader(cookies?: Record<string, string>): string | undefined {
   if (!cookies || Object.keys(cookies).length === 0) return undefined;
   return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join("; ");
 }
@@ -105,20 +134,22 @@ function parseSetCookie(res: Response): Record<string, string> {
   return out;
 }
 
-export async function ssFetch<T = unknown>(
+function buildInit(
   method: string,
-  resourcePath: string,
-  opts: SsFetchOptions,
-): Promise<SsFetchResult<T>> {
-  const url = buildUrl(opts.baseUrl, resourcePath, opts.query);
+  opts: Pick<SsFetchOptions, "auth" | "cookies" | "headers" | "body">,
+  accept: string,
+  redirect: RequestRedirect,
+): RequestInit {
   const headers: Record<string, string> = {
     "User-Agent": `evo-voice-cli/${VERSION}`,
-    Accept: "application/json",
+    Accept: accept,
+    ...(opts.headers ?? {}),
   };
   const cookieStr = cookieHeader(opts.cookies);
-  if (cookieStr) headers["Cookie"] = cookieStr;
+  if (cookieStr) headers.Cookie = cookieStr;
+  if (opts.auth) Object.assign(headers, opts.auth.headers());
 
-  const init: RequestInit = { method, headers, redirect: "manual" };
+  const init: RequestInit = { method, headers, redirect };
   if (opts.body !== undefined && opts.body !== null) {
     if (isMultipartBody(opts.body)) {
       const form = new FormData();
@@ -135,9 +166,41 @@ export async function ssFetch<T = unknown>(
       init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
     }
   }
+  return init;
+}
 
+/**
+ * Sends a request; on a 401 lets the auth session decide whether the session
+ * died (renew and resend once) or the server refused permission (return the
+ * 401 untouched so the caller reports it as FORBIDDEN).
+ */
+async function sendWithAuth(
+  url: string,
+  makeInit: () => RequestInit,
+  opts: Pick<SsFetchOptions, "auth" | "retry">,
+): Promise<Response> {
   const shouldRetry = opts.retry !== false;
-  const res = await doFetch(url, init, shouldRetry);
+  await opts.auth?.prepare?.();
+  let res = await doFetch(url, makeInit(), shouldRetry);
+  opts.auth?.absorbCookies?.(parseSetCookie(res));
+  if (res.status !== 401 || !opts.auth) return res;
+  if ((await opts.auth.onUnauthorized()) !== "retry") return res;
+  await res.body?.cancel().catch(() => undefined);
+  res = await doFetch(url, makeInit(), shouldRetry);
+  opts.auth.absorbCookies?.(parseSetCookie(res));
+  return res;
+}
+
+export async function ssFetch<T = unknown>(
+  method: string,
+  resourcePath: string,
+  opts: SsFetchOptions,
+): Promise<SsFetchResult<T>> {
+  // Backstop for read-only mode: the write gate refuses writes earlier, but no
+  // code path may send anything other than a GET (or a sign-in) while read-only.
+  if (method.toUpperCase() !== "GET" && !SIGN_IN_PATHS.has(resourcePath)) assertWritable(`${method} ${resourcePath}`);
+  const url = buildUrl(opts.baseUrl, resourcePath, opts.query);
+  const res = await sendWithAuth(url, () => buildInit(method, opts, "application/json", "manual"), opts);
 
   const setCookies = opts.captureCookies ? parseSetCookie(res) : undefined;
 
@@ -148,13 +211,33 @@ export async function ssFetch<T = unknown>(
   const text = await res.text();
   const data = text.length > 0 ? safeJson(text) : undefined;
 
-  if (!res.ok) {
-    throw new CliError(
-      statusToExit(res.status),
-      formatHttpError(method, url, res.status, data, text),
+  if (!res.ok) throw httpError(method, url, res.status, data, text, opts.auth);
+  return { data: data as T, status: res.status, cookies: setCookies };
+}
+
+/**
+ * A 401 that survives the auth session's diagnosis is a permission refusal:
+ * the Voice API answers 401 "Not authorized" for missing roles and for records
+ * outside the caller's tenant, not only for dead sessions.
+ */
+function httpError(
+  method: string,
+  url: string,
+  status: number,
+  data: unknown,
+  rawText: string,
+  auth: RequestAuth | undefined,
+): CliError {
+  const base = formatHttpError(method, url, status, data, rawText);
+  if (status === 401 && auth) {
+    return new CliError(
+      EXIT.FORBIDDEN,
+      `${base}\nThe server refused this request, but the ${auth.describe()} is still valid: ` +
+        "this user lacks permission for this endpoint, or the record belongs to another tenant. " +
+        "Signing in again will not help. Check the tenant with `evov whoami`.",
     );
   }
-  return { data: data as T, status: res.status, cookies: setCookies };
+  return new CliError(statusToExit(status), base);
 }
 
 export function isMultipartBody(body: unknown): body is MultipartRequestBody {
@@ -164,23 +247,14 @@ export function isMultipartBody(body: unknown): body is MultipartRequestBody {
 
 export async function ssDownload(
   resourcePath: string,
-  opts: Pick<SsFetchOptions, "baseUrl" | "cookies" | "query" | "retry">,
+  opts: Pick<SsFetchOptions, "baseUrl" | "auth" | "cookies" | "query" | "retry">,
 ): Promise<DownloadResult> {
   const url = buildUrl(opts.baseUrl, resourcePath, opts.query);
-  const headers: Record<string, string> = {
-    "User-Agent": `evo-voice-cli/${VERSION}`,
-    Accept: "*/*",
-  };
-  const cookieStr = cookieHeader(opts.cookies);
-  if (cookieStr) headers.Cookie = cookieStr;
-  const response = await doFetch(url, { method: "GET", headers, redirect: "follow" }, opts.retry !== false);
+  const response = await sendWithAuth(url, () => buildInit("GET", opts, "*/*", "follow"), opts);
   if (!response.ok) {
     const text = await response.text();
     const data = text.length > 0 ? safeJson(text) : undefined;
-    throw new CliError(
-      statusToExit(response.status),
-      formatHttpError("GET", url, response.status, data, text),
-    );
+    throw httpError("GET", url, response.status, data, text, opts.auth);
   }
   const disposition = response.headers.get("content-disposition") ?? "";
   const nameMatch = /filename\*?=(?:UTF-8''|\")?([^\";]+)/i.exec(disposition);
@@ -254,6 +328,30 @@ export async function postCredentials(
   return res.cookies ?? {};
 }
 
+export function basicAuthHeader(userName: string, password: string): string {
+  return `Basic ${Buffer.from(`${userName}:${password}`, "utf8").toString("base64")}`;
+}
+
+/**
+ * Authenticates through ServiceStack's BasicAuthProvider (POST /auth/basic with
+ * the Authorization header). Validates the password and opens a server session,
+ * whose cookies let Basic mode reach endpoints that ignore the Basic header.
+ */
+export async function basicSignIn(
+  baseUrl: string,
+  userName: string,
+  password: string,
+): Promise<Record<string, string>> {
+  const res = await ssFetch("POST", "/auth/basic", {
+    baseUrl,
+    headers: { Authorization: basicAuthHeader(userName, password) },
+    body: {},
+    captureCookies: true,
+    retry: false,
+  });
+  return res.cookies ?? {};
+}
+
 export interface AuthStatusResponse {
   id?: string;
   isAuthenticated?: boolean;
@@ -268,11 +366,30 @@ export interface AuthStatusResponse {
   // ...there are more fields but these are what the CLI needs
 }
 
-export async function getAuthStatus(baseUrl: string, cookies: Record<string, string>): Promise<AuthStatusResponse> {
-  const res = await ssFetch<AuthStatusResponse>("GET", "/auth/status", { baseUrl, cookies });
-  return res.data;
+/** /auth/status with raw cookies and no renewal (recovery probes). */
+export async function probeAuthStatus(
+  baseUrl: string,
+  cookies: Record<string, string>,
+): Promise<AuthStatusResponse> {
+  const res = await ssFetch<AuthStatusResponse>("GET", "/auth/status", { baseUrl, cookies, retry: false });
+  return res.data ?? { isAuthenticated: false };
 }
 
-export function isProfileAuthenticated(profile: Pick<EnvProfile, "cookies">): boolean {
-  return !!profile.cookies && Object.keys(profile.cookies).length > 0;
+/**
+ * /auth/status answers 200 {isAuthenticated:false} for a dead session instead
+ * of 401, so renewal is triggered here explicitly.
+ */
+export async function getAuthStatus(baseUrl: string, auth: RequestAuth): Promise<AuthStatusResponse> {
+  await auth.ensureSession?.();
+  const first = await ssFetch<AuthStatusResponse>("GET", "/auth/status", { baseUrl, auth });
+  if (first.data?.isAuthenticated) return first.data;
+  if ((await auth.onUnauthorized()) !== "retry") return first.data ?? { isAuthenticated: false };
+  const second = await ssFetch<AuthStatusResponse>("GET", "/auth/status", { baseUrl, auth });
+  return second.data ?? { isAuthenticated: false };
+}
+
+export function accountsFromStatus(status: AuthStatusResponse): { id: string; name: string }[] {
+  const ids = status.accountIds ?? [];
+  const names = status.accountNames ?? [];
+  return ids.map((id, i) => ({ id, name: names[i] ?? "(unnamed)" }));
 }

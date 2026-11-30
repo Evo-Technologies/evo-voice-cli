@@ -1,8 +1,8 @@
 import { Command, Option } from "commander";
 
+import { requireSession } from "../auth-session.js";
 import {
   loadConfig,
-  requireAuthenticated,
   resolveActiveEnv,
   type EnvName,
 } from "../config.js";
@@ -68,9 +68,9 @@ export function buildSessionCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & ListOpts>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
 
-      const accountId = resolveAccountId(globals, env.profile.accountId);
+      const accountId = env.profile.accountId;
       const query: Record<string, string | number | string[] | boolean | undefined> = {
         accountIds: accountId ? [accountId] : undefined,
         page: opts.page,
@@ -98,7 +98,7 @@ export function buildSessionCommand(): Command {
       printBanner(env, globals, prof.user);
       const res = await ssFetch("GET", "/sessions", {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
         query: query as Record<string, string | number | boolean | string[] | undefined>,
       });
       emit(res.data, { ...globals, emptyExit: true });
@@ -111,7 +111,7 @@ export function buildSessionCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       if (globals.dryRun) {
         emit(planRequest("GET", env.profile.baseUrl, `/sessions/${encodeURIComponent(id)}`, {}), globals);
         return;
@@ -119,7 +119,7 @@ export function buildSessionCommand(): Command {
       printBanner(env, globals, prof.user);
       const res = await ssFetch("GET", `/sessions/${encodeURIComponent(id)}`, {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
       });
       emit(res.data, globals);
     });
@@ -132,7 +132,7 @@ export function buildSessionCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & { archive?: boolean }>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       const query: Record<string, string | number | boolean | string[] | undefined> = {
         specificIds: [id],
         countPerPage: 1,
@@ -146,7 +146,7 @@ export function buildSessionCommand(): Command {
       printBanner(env, globals, prof.user);
       const res = await ssFetch<{ items?: { log?: unknown[] }[] }>("GET", "/sessions", {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
         query,
       });
       const log = res.data?.items?.[0]?.log ?? [];
@@ -161,7 +161,7 @@ export function buildSessionCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & { file?: string }>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       if (!opts.file) throw new CliError(EXIT.USAGE, "--file is required");
       const body = readBodyFromFlag(opts.file);
 
@@ -172,7 +172,7 @@ export function buildSessionCommand(): Command {
       printBanner(env, globals, prof.user);
 
       const accountName = env.profile.accountName ?? "(unknown account)";
-      const result = await executeWrite(env, prof.cookies, {
+      const result = await executeWrite(env, prof.auth, {
         method: "PATCH",
         path: `/sessions/${encodeURIComponent(id)}`,
         body,
@@ -189,9 +189,9 @@ export function buildSessionCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & { startDateTime?: string; endDateTime?: string }>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
 
-      const accountId = resolveAccountId(globals, env.profile.accountId);
+      const accountId = env.profile.accountId;
       if (!accountId) throw new CliError(EXIT.USAGE, "No account id resolved; set --account-id or `evov account use ...` first.");
       if (!opts.startDateTime || !opts.endDateTime) {
         throw new CliError(EXIT.USAGE, "--start-date-time and --end-date-time are required for `session delete`.");
@@ -212,7 +212,7 @@ export function buildSessionCommand(): Command {
 
       const accountName = env.profile.accountName ?? "(unknown account)";
       const summary = `Delete sessions for ${accountName} on ${env.name === "prod" ? "PRODUCTION" : "STAGING"} between ${opts.startDateTime} and ${opts.endDateTime}`;
-      const result = await executeWrite(env, prof.cookies, {
+      const result = await executeWrite(env, prof.auth, {
         method: "DELETE",
         path: "/sessions",
         query,
@@ -381,15 +381,6 @@ function addBodyAction(
     });
 }
 
-function resolveAccountId(globals: GlobalFlags, fallback?: string): string | undefined {
-  if (globals.accountId) return globals.accountId;
-  if (globals.accountName) {
-    // Best effort: we can only validate by name during `auth login` or `account use`; here we just pass through.
-    // Skill teaches: use `account use` to switch persistently. Inline override by name is rare.
-    return undefined; // We don't trust name-based override at this stage; require id.
-  }
-  return fallback;
-}
 
 function listChangedKeys(body: unknown): string {
   if (!body || typeof body !== "object") return "(non-object body)";

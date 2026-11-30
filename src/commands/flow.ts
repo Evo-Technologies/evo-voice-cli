@@ -1251,7 +1251,7 @@ async function fetchData(
 ): Promise<unknown> {
   const response = await ssFetch("GET", path, {
     baseUrl: context.env.profile.baseUrl,
-    cookies: context.cookies,
+    auth: context.auth,
     query,
   });
   return response.data;

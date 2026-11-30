@@ -1,8 +1,8 @@
 import { Command, Option } from "commander";
 
+import { requireSession } from "../auth-session.js";
 import {
   loadConfig,
-  requireAuthenticated,
   resolveActiveEnv,
   type EnvName,
 } from "../config.js";
@@ -87,9 +87,9 @@ export function buildEndpointCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & ListOpts>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
 
-      const accountId = resolveAccountId(globals, env.profile.accountId);
+      const accountId = env.profile.accountId;
       const query: Record<string, string | number | boolean | string[] | undefined> = {
         accountIds: accountId ? [accountId] : undefined,
         page: opts.page,
@@ -121,7 +121,7 @@ export function buildEndpointCommand(): Command {
       printBanner(env, globals, prof.user);
       const res = await ssFetch("GET", "/endpoints", {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
         query,
       });
       emit(res.data, { ...globals, emptyExit: true });
@@ -134,7 +134,7 @@ export function buildEndpointCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       if (globals.dryRun) {
         emit(planRequest("GET", env.profile.baseUrl, `/endpoints/${encodeURIComponent(id)}`, {}), globals);
         return;
@@ -142,7 +142,7 @@ export function buildEndpointCommand(): Command {
       printBanner(env, globals, prof.user);
       const res = await ssFetch("GET", `/endpoints/${encodeURIComponent(id)}`, {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
       });
       emit(res.data, globals);
     });
@@ -155,7 +155,7 @@ export function buildEndpointCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags & { file?: string }>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       if (!opts.file) throw new CliError(EXIT.USAGE, "--file is required");
       const body = readBodyFromFlag(opts.file);
 
@@ -166,7 +166,7 @@ export function buildEndpointCommand(): Command {
       printBanner(env, globals, prof.user);
 
       const accountName = env.profile.accountName ?? "(unknown account)";
-      const result = await executeWrite(env, prof.cookies, {
+      const result = await executeWrite(env, prof.auth, {
         method: "PATCH",
         path: `/endpoints/${encodeURIComponent(id)}`,
         body,
@@ -336,10 +336,6 @@ export function buildEndpointCommand(): Command {
   return root;
 }
 
-function resolveAccountId(globals: GlobalFlags, fallback?: string): string | undefined {
-  if (globals.accountId) return globals.accountId;
-  return fallback;
-}
 
 function optionalList(arr: string[] | undefined): string[] | undefined {
   return arr && arr.length > 0 ? arr : undefined;

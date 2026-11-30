@@ -40,17 +40,30 @@ Requires Node 18+.
 
 ## Configure
 
-Evo Voice uses ServiceStack cookie auth. No API keys — sign in with your dashboard email + password; the CLI stores the session cookies (mode 600, no password at rest).
+The Evo Voice API has no API keys or bearer tokens, only your dashboard email + password (ServiceStack credentials or Basic auth). Sign in once:
 
 ```bash
 evov env use staging                 # or prod
-evov auth login                      # prompts for email + password
+evov auth login                      # prompts for email + password (email defaults to the saved one)
 evov whoami                          # confirm env + account
 ```
 
-Scripted login:
+Login never makes you pick a tenant. It keeps your previous active tenant (or the only one), else leaves none selected; choose one per command with `--account-name`, or with `evov account use`.
+
+Two auth modes, chosen with `--mode` and remembered per env:
+
+| Mode | Each request sends | When the session ends |
+|------|--------------------|-----------------------|
+| `cookie` (default) | Session cookies saved in `~/.config/evo-voice/credentials.json` (mode 600) | The CLI signs in again with the saved password, saves the new cookies and carries on |
+| `basic` | `Authorization: Basic` with the saved password | Nothing to expire until the password changes |
+
+Either way, the password is kept in the OS credential store (Windows Credential Manager, macOS Keychain, libsecret on Linux), never in the credentials file. `--no-save-password` opts out (cookie mode only; you then log in again when the session expires). `evov auth logout` removes both cookies and the saved password.
+
+A 401 from the server doesn't automatically mean you're logged out: the API also answers 401 "Not authorized" when your user lacks a role or the record belongs to another tenant. The CLI checks `/auth/status`. If the session is fine, it reports a permission refusal (exit 6); signing in again wouldn't help. Exit 4 means there was nothing saved to sign in with, or the saved password was rejected.
+
+Scripted / CI login (never put the password itself on the command line):
 ```bash
-echo "$PW" | evov auth login --user mike@evo.tech --password - --account-name "Acme Corp" --no-input
+EVO_VOICE_KEYRING=off EVO_VOICE_PASSWORD=... evov auth login --user ci@evo.tech --no-input --no-save-password
 ```
 
 Credentials live at `~/.config/evo-voice/credentials.json` (overridable via `EVO_VOICE_CONFIG_DIR`).
@@ -68,7 +81,16 @@ evov account guard 10              # configure 1..1440 minutes
 evov account guard off             # disable explicitly
 ```
 
-`account list`, `account use`, `account confirm`, authentication/environment commands, schema/help, and local flow-file/blueprint inspection remain available during lockout. Switching accounts clears confirmation. Cross-tenant one-call `--account-id` overrides are refused while the guard is enabled; switch and reconfirm instead.
+`account list`, `account use`, `account confirm`, authentication/environment commands, schema/help, and local flow-file/blueprint inspection remain available during lockout. Switching accounts clears confirmation. The guard covers reads as well as writes.
+
+**Pinned tenants (delegated agents).** A tenant named on the command itself is explicit, so it can't be stale. It skips the idle gate, applies to that one command, and never changes the saved tenant, so parallel agents can each work in a different tenant:
+
+```bash
+evov session list --account-name "Acme Corp"          # or --account-id 5f8e...
+EVO_VOICE_ACCOUNT="Acme Corp" evov flow list          # whole-process form, for agent harnesses
+```
+
+Names resolve case-insensitively against your accessible accounts (cached; refetched on a miss). Production writes still need two-phase confirmation.
 
 **2. Mandatory env/account banner on stderr** before every call:
 ```
@@ -95,6 +117,29 @@ evov confirm zX9k2pQa
 The skill instructs the LLM to quote the `summary` verbatim back to the human and wait for explicit confirmation in the next message before running `evov confirm`. This catches the "the LLM was set to the wrong account" failure mode that no flag-based gate can.
 
 Within the active window, reads and staging writes run normally (`session delete` requires `--force`). Neither `whoami` nor local/offline flow inspection silently extends tenant activity.
+
+## Running unattended (agent gateways)
+
+On a server where agents call `evov` through a gateway, configure it with environment variables instead of `auth login`:
+
+```bash
+# Who signs in: per env, password from a secret mount. Keep the OS keyring out of it.
+EVO_VOICE_PROD_USER=voice-agent@evo.tech
+EVO_VOICE_PROD_PASSWORD_FILE=/run/credentials/evov/prod-password
+EVO_VOICE_KEYRING=off
+
+# What this agent may do (set per agent run by the gateway).
+EVO_VOICE_ENV=prod
+EVO_VOICE_LOCK=1                     # env (and tenant, if set) can't be changed
+EVO_VOICE_ACCOUNT="Acme Corp"        # the tenant the task is about
+EVO_VOICE_READ_ONLY=1                # diagnosis agents: no writes at all
+EVO_VOICE_REQUIRE_TENANT=1           # roaming read agents: every command names its tenant
+EVO_VOICE_APPROVAL=ticket:EVO-123    # write agents: the approved ticket, logged with every write
+```
+
+The first command signs in and saves the session; later processes reuse it and sign in again when it expires. Config and pending-write files are updated atomically under a lock, so parallel agents are safe. Every executed write is appended to `audit.jsonl` with its approval.
+
+The gateway should still build argv itself and never pass agent-supplied file paths (`-f <path>`, `--out`, `--upload`, ...): the CLI would read or write them as the gateway's user. Pass bodies on stdin with `-f -`.
 
 ## Use with Claude Code
 
@@ -188,7 +233,7 @@ By default, JSON to stdout (pretty in a TTY, compact when piped). Other modes:
 
 ## Exit codes
 
-`0` ok · `1` err · `2` usage · `3` empty · `4` auth · `5` not-found · `6` forbidden · `7` rate-limit · `8` retryable upstream · `9` not-impl · `10` config · **`11` production confirmation required** · **`12` concurrent-change/verification conflict** · **`13` tenant reconfirmation required**
+`0` ok · `1` err · `2` usage · `3` empty · `4` not signed in / session can't be renewed · `5` not-found · `6` permission refused (session fine) · `7` rate-limit · `8` retryable upstream · `9` not-impl · `10` config · **`11` production confirmation required** · **`12` concurrent-change/verification conflict** · **`13` tenant reconfirmation required** · **`14` confirm token unknown/expired/used** · **`15` write refused: read-only process**
 
 ## Environment variables
 
@@ -197,7 +242,16 @@ By default, JSON to stdout (pretty in a TTY, compact when piped). Other modes:
 | `EVO_VOICE_CONFIG_DIR`  | Override config dir (default `~/.config/evo-voice`)                  |
 | `EVO_VOICE_CACHE_DIR`   | Override cache dir for pending actions (default `~/.cache/evo-voice`)|
 | `EVO_VOICE_USER`        | Default `--user` for `auth login`                                    |
-| `EVO_VOICE_PASSWORD`    | Default `--password` for `auth login`                                |
+| `EVO_VOICE_PASSWORD`    | Password for `auth login`, session renewal and basic mode (wins over the OS credential store) |
+| `EVO_VOICE_ACCOUNT`     | Pin the tenant (name or id) for every command in the process         |
+| `EVO_VOICE_KEYRING`     | `off` disables the OS credential store; `keyutils` allows Linux's volatile kernel keyring |
+| `EVO_VOICE_<ENV>_USER` / `_PASSWORD` / `_PASSWORD_FILE` | Per-env credentials for unattended hosts; no `auth login` needed |
+| `EVO_VOICE_ENV`         | Env for this process instead of the saved one                        |
+| `EVO_VOICE_READ_ONLY`   | `1`: refuse every write (exit 15)                                    |
+| `EVO_VOICE_REQUIRE_TENANT` | `1`: every command must pin its tenant                            |
+| `EVO_VOICE_LOCK`        | `1`: fix env and tenant to `EVO_VOICE_ENV` / `EVO_VOICE_ACCOUNT`     |
+| `EVO_VOICE_APPROVAL`    | Reference (e.g. `ticket:EVO-123`) recorded with every write          |
+| `EVO_VOICE_AUDIT_LOG`   | Audit log path (default `audit.jsonl` in the cache dir)              |
 | `EVO_VOICE_NO_BANNER`   | Set to `1` to suppress the env/account banner                        |
 | `EVO_VOICE_TENANT_IDLE_MINUTES` | Override guard timeout with 1..1440, 0, or `off`            |
 | `EVO_VOICE_SMOKE_ACCOUNT` | Staging account for the opt-in flow smoke test                      |

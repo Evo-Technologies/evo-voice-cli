@@ -10,6 +10,7 @@ import {
   saveConfig,
   type ConfigFile,
 } from "../src/config.js";
+import { AuthSession } from "../src/auth-session.js";
 import { EXIT } from "../src/exit-codes.js";
 import { executeWrite } from "../src/write-gate.js";
 import { buildSessionCommand } from "../src/commands/session.js";
@@ -50,6 +51,12 @@ function seedConfig(envName: "prod" | "staging"): void {
   saveConfig(cfg);
 }
 
+function cookieAuth(name: "prod" | "staging", cookies: Record<string, string>): AuthSession {
+  return new AuthSession({
+    env: name, baseUrl: ENV_DEFAULTS[name].baseUrl, mode: "cookie", loginUser: "mike@evo.tech", cookies, persist: false,
+  });
+}
+
 describe("executeWrite (the two-phase gate)", () => {
   it("on staging — calls the API directly", async () => {
     seedConfig("staging");
@@ -64,7 +71,7 @@ describe("executeWrite (the two-phase gate)", () => {
         accountId: "acc1",
       },
     };
-    const result = await executeWrite(env, env.profile.cookies, {
+    const result = await executeWrite(env, cookieAuth(env.name, env.profile.cookies), {
       method: "DELETE",
       path: "/sessions",
       query: { accountId: "acc1", startDateTime: "2026-05-01T00:00:00Z", endDateTime: "2026-05-02T00:00:00Z" },
@@ -95,7 +102,7 @@ describe("executeWrite (the two-phase gate)", () => {
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
     try {
-      await executeWrite(env, env.profile.cookies, {
+      await executeWrite(env, cookieAuth(env.name, env.profile.cookies), {
         method: "DELETE",
         path: "/sessions",
         query: { accountId: "acc1", startDateTime: "2026-05-04T00:00:00Z", endDateTime: "2026-05-10T23:59:59Z" },

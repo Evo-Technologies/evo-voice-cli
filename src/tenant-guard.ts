@@ -1,16 +1,23 @@
 import { Command } from "commander";
 
+import { resolvePinnedTenant } from "./accounts.js";
 import {
+  authModeOf,
+  defaultEnvName,
+  hasCredentials,
   loadConfig,
   requireAuthenticated,
   resolveActiveEnv,
-  saveConfig,
+  setPinnedTenant,
+  updateConfig,
   type ConfigFile,
   type EnvName,
   type EnvProfile,
+  type ResolvedEnv,
 } from "./config.js";
 import { CliError, EXIT } from "./exit-codes.js";
 import { emit, type GlobalFlags } from "./output.js";
+import { isContextLocked, policySummary, requiresPinnedTenant } from "./policy.js";
 
 export const DEFAULT_TENANT_IDLE_MINUTES = 15;
 
@@ -24,7 +31,9 @@ export interface TenantGuardStatus {
   lastTenantActivityAt?: string;
   idleForMinutes?: number;
   confirmationRequired: boolean;
-  reason?: "never-confirmed" | "idle" | "account-override" | "pending-account-mismatch";
+  reason?: "never-confirmed" | "idle" | "pending-account-mismatch";
+  /** Set when this call names its tenant explicitly; the idle guard does not apply. */
+  pinnedBy?: string;
 }
 
 export function effectiveTenantIdleMinutes(cfg: ConfigFile): number | null {
@@ -72,9 +81,9 @@ export function configureTenantGuard(value: number | null): { idleMinutes: numbe
   if (value !== null && (!Number.isInteger(value) || value < 1 || value > 1440)) {
     throw new CliError(EXIT.USAGE, "Tenant idle timeout must be an integer from 1 to 1440 minutes, or off.");
   }
-  const cfg = loadConfig();
-  cfg.tenantGuardIdleMinutes = value;
-  saveConfig(cfg);
+  updateConfig((cfg) => {
+    cfg.tenantGuardIdleMinutes = value;
+  });
   return { idleMinutes: value, enabled: value !== null };
 }
 
@@ -83,7 +92,9 @@ export function confirmTenantContext(
   nameOrId: string,
 ): TenantGuardStatus {
   const cfg = loadConfig();
-  const env = resolveActiveEnv(cfg, envOverride);
+  const name = envOverride ?? defaultEnvName(cfg);
+  // The saved profile, never a pinned overlay: confirmation is about the saved active tenant.
+  const env: ResolvedEnv = { name, profile: cfg.envs[name] ?? resolveActiveEnv(cfg, name).profile };
   const profile = requireAuthenticated(env);
   if (!profile.accountId || !profile.accountName) {
     throw new CliError(EXIT.USAGE, "No active tenant is selected. Run `evov account list` and `evov account use <nameOrId>` first.");
@@ -97,39 +108,65 @@ export function confirmTenantContext(
     );
   }
   const now = new Date().toISOString();
-  env.profile = { ...profile, tenantConfirmedAt: now, lastTenantActivityAt: now };
-  cfg.envs[env.name] = env.profile;
-  saveConfig(cfg);
-  return tenantGuardStatus(cfg, env.name, env.profile);
+  const saved = updateConfig((latest) => {
+    const current = latest.envs[env.name];
+    if (current) latest.envs[env.name] = { ...current, tenantConfirmedAt: now, lastTenantActivityAt: now };
+  });
+  return tenantGuardStatus(saved, env.name, saved.envs[env.name] ?? profile);
 }
 
-export function enforceTenantGuard(command: Command): void {
-  if (isTenantGuardExempt(command)) return;
+/**
+ * Runs before every command.
+ *
+ * A tenant named on the call itself (--account-id, --account-name or
+ * EVO_VOICE_ACCOUNT) is explicit, so it is not stale: it skips the idle
+ * confirmation, applies to this process only, and leaves the saved active
+ * tenant and its activity clock alone. That is what lets a delegated agent
+ * work in a pre-chosen tenant without stopping to ask, and lets parallel
+ * agents work in different tenants without overwriting each other.
+ *
+ * Without one, the command uses the saved active tenant, which must be
+ * confirmed and inside its idle window.
+ */
+export async function enforceTenantGuard(command: Command): Promise<void> {
+  setPinnedTenant(undefined);
+  enforceContextLock(command);
+  const exempt = isTenantGuardExempt(command);
+  if (exempt && !acceptsPinnedTenant(command)) return;
+
   const globals = command.optsWithGlobals<GlobalFlags>();
+  const pinned = await resolvePinnedTenant(globals);
+  if (pinned) {
+    setPinnedTenant(pinned);
+    return;
+  }
+  if (exempt) return;
+  if (requiresPinnedTenant()) {
+    // Unattended (gateway) use: nobody is there to answer a tenant confirmation.
+    throw new CliError(
+      EXIT.USAGE,
+      "This process requires every command to name its tenant (EVO_VOICE_REQUIRE_TENANT). " +
+        "Pass --account-name \"<tenant>\" or --account-id <id>, or set EVO_VOICE_ACCOUNT.",
+    );
+  }
+
   const cfg = loadConfig();
   const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
   const profile = requireAuthenticated(env);
-  if (globals.accountId && globals.accountId !== profile.accountId && effectiveTenantIdleMinutes(cfg) !== null) {
-    requireTenantConfirmation({
-      enabled: true,
-      idleMinutes: effectiveTenantIdleMinutes(cfg),
-      env: env.name,
-      accountId: globals.accountId,
-      accountName: undefined,
-      confirmationRequired: true,
-      reason: "account-override",
-    }, globals, "A one-call --account-id override cannot use another tenant while the guard is enabled. Switch and reconfirm it first.");
-  }
   const status = tenantGuardStatus(cfg, env.name, profile);
   if (status.confirmationRequired) requireTenantConfirmation(status, globals);
-  touchTenantActivity(cfg, env.name, profile);
+  touchTenantActivity(env.name);
 }
 
 export function enforcePendingTenantGuard(
   envName: EnvName,
   expectedAccountId: string | undefined,
   globals: GlobalFlags,
+  pinned = false,
 ): void {
+  // A token created under a pinned tenant already binds env + account, and a
+  // human confirmed its summary, which names that tenant.
+  if (pinned) return;
   const cfg = loadConfig();
   const env = resolveActiveEnv(cfg, envName);
   const profile = requireAuthenticated(env);
@@ -144,7 +181,64 @@ export function enforcePendingTenantGuard(
   }
   const status = tenantGuardStatus(cfg, env.name, profile);
   if (status.confirmationRequired) requireTenantConfirmation(status, globals);
-  touchTenantActivity(cfg, env.name, profile);
+  touchTenantActivity(env.name);
+}
+
+const LOCKED_COMMANDS = new Set(["env use", "account use", "account confirm", "account guard", "auth login", "auth logout"]);
+
+/**
+ * EVO_VOICE_LOCK: the gateway fixed this process's env (EVO_VOICE_ENV) and,
+ * optionally, its tenant (EVO_VOICE_ACCOUNT, checked in resolvePinnedTenant).
+ * Refuse --env overrides and the commands that change saved context.
+ */
+function enforceContextLock(command: Command): void {
+  if (!isContextLocked()) return;
+  const lockedEnv = process.env.EVO_VOICE_ENV?.trim();
+  if (!lockedEnv) {
+    throw new CliError(EXIT.CONFIG, "EVO_VOICE_LOCK needs EVO_VOICE_ENV (prod or staging) to say which env to lock to.");
+  }
+  const key = commandPath(command).slice(0, 2).join(" ");
+  if (LOCKED_COMMANDS.has(key)) {
+    throw new CliError(EXIT.USAGE, `\`evov ${key}\` is disabled: this process's env and tenant are locked (EVO_VOICE_LOCK).`);
+  }
+  const globals = command.optsWithGlobals<GlobalFlags>();
+  if (globals.env && globals.env !== lockedEnv) {
+    throw new CliError(EXIT.USAGE, `This process is locked to ${lockedEnv} (EVO_VOICE_LOCK); --env ${globals.env} refused.`);
+  }
+}
+
+/** whoami is guard-exempt but should show what a pinned tenant resolves to. */
+function acceptsPinnedTenant(command: Command): boolean {
+  const names = commandPath(command);
+  return names[0] === "whoami" || (names[0] === "auth" && names[1] === "whoami");
+}
+
+/** Shared payload for `evov whoami` and `evov auth whoami`. */
+export function whoamiPayload(cfg: ConfigFile, env: ResolvedEnv): Record<string, unknown> {
+  const guard: TenantGuardStatus = env.pinned
+    ? {
+        enabled: effectiveTenantIdleMinutes(cfg) !== null,
+        idleMinutes: effectiveTenantIdleMinutes(cfg),
+        env: env.name,
+        accountId: env.pinned.accountId,
+        accountName: env.pinned.accountName,
+        confirmationRequired: false,
+        pinnedBy: env.pinned.source,
+      }
+    : tenantGuardStatus(cfg, env.name, env.profile);
+  return {
+    env: env.name,
+    baseUrl: env.profile.baseUrl,
+    user: env.profile.user ?? null,
+    authMode: authModeOf(env.profile),
+    accountId: env.profile.accountId ?? null,
+    accountName: env.profile.accountName ?? null,
+    pinnedBy: env.pinned?.source ?? null,
+    accountChangedAt: env.profile.accountChangedAt ?? null,
+    authenticated: hasCredentials(env.profile, env.name),
+    tenantGuard: guard,
+    policy: policySummary(),
+  };
 }
 
 export function isTenantGuardExempt(command: Command): boolean {
@@ -170,10 +264,11 @@ function commandPath(command: Command): string[] {
   return values;
 }
 
-function touchTenantActivity(cfg: ConfigFile, envName: EnvName, profile: EnvProfile): void {
-  const now = new Date().toISOString();
-  cfg.envs[envName] = { ...profile, lastTenantActivityAt: now };
-  saveConfig(cfg);
+function touchTenantActivity(envName: EnvName): void {
+  updateConfig((cfg) => {
+    const profile: EnvProfile | undefined = cfg.envs[envName];
+    if (profile) cfg.envs[envName] = { ...profile, lastTenantActivityAt: new Date().toISOString() };
+  });
 }
 
 function requireTenantConfirmation(status: TenantGuardStatus, globals: GlobalFlags, detail?: string): never {
@@ -192,13 +287,15 @@ function requireTenantConfirmation(status: TenantGuardStatus, globals: GlobalFla
     lastTenantActivityAt: status.lastTenantActivityAt,
     reason: status.reason,
     instruction: "Ask the user which tenant they intend, wait for their reply, then run `evov account confirm <exact-name-or-id>`.",
+    delegatedInstruction: "If your task already names its tenant, do not ask: re-run the command with --account-name \"<that tenant>\" (or --account-id).",
   }, { ...globals, out: undefined, plain: false });
   if (!globals.quiet) {
     process.stderr.write(
       `${detail ? `${detail}\n` : ""}` +
       `Tenant confirmation required for ${status.accountName ?? status.accountId ?? "the active tenant"}.\n` +
       "Ask the user to confirm the intended tenant, then run:\n" +
-      `    evov account confirm "${status.accountName ?? status.accountId ?? "<nameOrId>"}"\n`,
+      `    evov account confirm "${status.accountName ?? status.accountId ?? "<nameOrId>"}"\n` +
+      "If the task already names its tenant, re-run with --account-name \"<tenant>\" instead of asking.\n",
     );
   }
   throw new CliError(EXIT.TENANT_CONFIRMATION_REQUIRED, "");

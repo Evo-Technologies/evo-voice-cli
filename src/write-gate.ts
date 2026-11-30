@@ -8,10 +8,12 @@ import {
   type RequestStateCheck,
   type ResolvedEnv,
 } from "./config.js";
+import { auditedWrite, describeBody } from "./audit.js";
 import { CliError, EXIT } from "./exit-codes.js";
 import { fingerprintJson, selectJsonFields } from "./fingerprint.js";
-import { ssFetch } from "./http.js";
+import { ssFetch, type RequestAuth } from "./http.js";
 import { emit, type GlobalFlags } from "./output.js";
+import { approvalRef, assertWritable } from "./policy.js";
 
 export interface WriteRequest {
   method: "POST" | "PATCH" | "DELETE" | "PUT";
@@ -43,12 +45,13 @@ function newToken(): string {
  */
 export async function executeWrite<T = unknown>(
   env: ResolvedEnv,
-  cookies: Record<string, string>,
+  auth: RequestAuth,
   req: WriteRequest,
   ctx: GlobalFlags,
 ): Promise<T | void> {
+  assertWritable(`${req.method} ${req.path} (${req.summary})`);
   if (req.precondition) {
-    await assertRequestState(env.profile.baseUrl, cookies, req.precondition, "precondition");
+    await assertRequestState(env.profile.baseUrl, auth, req.precondition, "precondition");
   }
   if (isProd(env)) {
     const token = newToken();
@@ -67,6 +70,8 @@ export async function executeWrite<T = unknown>(
       precondition: req.precondition,
       verification: req.verification,
       responseFields: req.responseFields,
+      pinned: env.pinned ? true : undefined,
+      approval: approvalRef(),
       action: `${req.method} ${req.path}`,
       summary: req.summary,
       createdAt: now.toISOString(),
@@ -84,6 +89,7 @@ export async function executeWrite<T = unknown>(
         ? { id: action.accountId, name: action.accountName }
         : null,
       summary: req.summary,
+      ...(action.approval ? { approval: action.approval } : {}),
     };
 
     // Emit phase-1 JSON to stdout (so agents can parse).
@@ -96,9 +102,14 @@ export async function executeWrite<T = unknown>(
         `   Action:  ${action.action}\n` +
         `   Account: ${action.accountName ?? "(unknown)"}\n` +
         `   Summary: ${req.summary}\n` +
-        `\nShow the summary to the user, get explicit confirmation that this is\n` +
-        `the right account and action, then run:\n` +
-        `    evov confirm ${token}\n` +
+        (action.approval
+          ? `   Approval: ${action.approval}\n` +
+            `\nCheck this against the approved ticket's scope. If it matches, run:\n` +
+            `    evov confirm ${token} --approval "${action.approval}"\n` +
+            `If it doesn't, don't confirm: escalate on the ticket.\n`
+          : `\nShow the summary to the user, get explicit confirmation that this is\n` +
+            `the right account and action, then run:\n` +
+            `    evov confirm ${token}\n`) +
         `Token expires in 5 minutes.\n`,
       );
     }
@@ -107,27 +118,39 @@ export async function executeWrite<T = unknown>(
   }
 
   // Staging — execute directly.
-  const res = await ssFetch<T>(req.method, req.path, {
+  const res = await auditedWrite({
+    env: env.name,
+    user: env.profile.loginUser ?? env.profile.user,
+    accountId: env.profile.accountId,
+    accountName: env.profile.accountName,
+    pinnedBy: env.pinned?.source,
+    method: req.method,
+    path: req.path,
+    query: req.query,
+    ...describeBody(req.body),
+    summary: req.summary,
+    approval: approvalRef(),
+  }, () => ssFetch<T>(req.method, req.path, {
     baseUrl: env.profile.baseUrl,
-    cookies,
+    auth,
     query: req.query as Record<string, string | number | boolean | string[] | undefined> | undefined,
     body: req.body,
-  });
+  }));
   if (req.verification) {
-    await assertRequestState(env.profile.baseUrl, cookies, req.verification, "verification");
+    await assertRequestState(env.profile.baseUrl, auth, req.verification, "verification");
   }
   return res.data;
 }
 
 export async function assertRequestState(
   baseUrl: string,
-  cookies: Record<string, string>,
+  auth: RequestAuth,
   check: RequestStateCheck,
   stage: "precondition" | "verification",
 ): Promise<void> {
   const response = await ssFetch(check.method, check.path, {
     baseUrl,
-    cookies,
+    auth,
     query: check.query as Record<string, string | number | boolean | string[] | undefined> | undefined,
   });
   const actualHash = fingerprintJson(selectJsonFields(response.data, check.fields));

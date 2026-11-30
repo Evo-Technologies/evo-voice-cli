@@ -2,9 +2,12 @@ import { Command } from "commander";
 
 import {
   ENV_DEFAULTS,
+  authModeOf,
+  hasCredentials,
   loadConfig,
   resolveActiveEnv,
-  saveConfig,
+  defaultEnvName,
+  updateConfig,
   type EnvName,
 } from "../config.js";
 import { CliError, EXIT } from "../exit-codes.js";
@@ -21,12 +24,13 @@ export function buildEnvCommand(): Command {
       const cfg = loadConfig();
       const rows = (Object.keys(ENV_DEFAULTS) as EnvName[]).map((name) => {
         const prof = cfg.envs[name];
-        const authenticated = !!prof?.cookies && Object.keys(prof.cookies).length > 0;
+        const authenticated = hasCredentials(prof, name);
         return {
           name,
           baseUrl: ENV_DEFAULTS[name].baseUrl,
-          active: cfg.activeEnv === name,
+          active: defaultEnvName(cfg) === name,
           authenticated,
+          authMode: prof ? authModeOf(prof) : null,
           accountId: prof?.accountId ?? null,
           accountName: prof?.accountName ?? null,
           user: prof?.user ?? null,
@@ -43,18 +47,19 @@ export function buildEnvCommand(): Command {
       if (name !== "prod" && name !== "staging") {
         throw new CliError(EXIT.USAGE, `Unknown env "${name}". Valid: prod, staging.`);
       }
-      const cfg = loadConfig();
-      cfg.activeEnv = name;
-      // Ensure the profile shell exists.
-      if (!cfg.envs[name]) cfg.envs[name] = { baseUrl: ENV_DEFAULTS[name].baseUrl };
-      saveConfig(cfg);
-      const env = resolveActiveEnv(cfg);
+      const cfg = updateConfig((latest) => {
+        latest.activeEnv = name;
+        // Ensure the profile shell exists.
+        if (!latest.envs[name]) latest.envs[name] = { baseUrl: ENV_DEFAULTS[name].baseUrl };
+      });
+      const env = resolveActiveEnv(cfg, name);
       emit({
         env: env.name,
         baseUrl: env.profile.baseUrl,
         accountName: env.profile.accountName ?? null,
         accountId: env.profile.accountId ?? null,
-        authenticated: !!env.profile.cookies && Object.keys(env.profile.cookies).length > 0,
+        authenticated: hasCredentials(env.profile, env.name),
+        ...(process.env.EVO_VOICE_ENV ? { note: `EVO_VOICE_ENV=${process.env.EVO_VOICE_ENV} overrides the saved env in this shell.` } : {}),
       }, globals);
     });
 
@@ -63,7 +68,7 @@ export function buildEnvCommand(): Command {
     .action((_opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
-      emit({ env: cfg.activeEnv }, globals);
+      emit({ env: defaultEnvName(cfg), source: process.env.EVO_VOICE_ENV ? "EVO_VOICE_ENV" : "saved" }, globals);
     });
 
   return cmd;

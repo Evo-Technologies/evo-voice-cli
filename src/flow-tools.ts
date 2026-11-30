@@ -92,6 +92,10 @@ export interface FlowEditResult {
   patch: { nodes: unknown[] };
   operations: Array<Record<string, unknown>>;
   validation: ReturnType<typeof validateFlowStructure>;
+  /** Errors introduced by this edit (not present in the flow before editing). */
+  newErrors: FlowIssue[];
+  /** Errors that already existed in the stored flow before this edit. */
+  preexistingErrors: FlowIssue[];
   diff: ReturnType<typeof diffFlowLogic>;
 }
 
@@ -139,6 +143,29 @@ export function buildFlowLogic(flowValue: unknown, includeDefaults = false): Jso
       if (parameter.isOutput === true) outputs[name] = compact;
       else inputs[name] = compact;
     }
+
+    // Transitions can be nested inside list/struct parameters (e.g. prompt choices);
+    // walk the full tree so nested edges count toward reachability. Top-level
+    // transitions (path without a dot) were already handled above.
+    walkParameters(parameters, (parameter, path) => {
+      if (!path.includes(".")) return;
+      if (asString(parameter.type) !== "Transition") return;
+      const target = valueString(parameter.value);
+      if (!target) {
+        if (includeDefaults) transitions.push({ on: path, target: null });
+        return;
+      }
+      const targetNode = nodeById.get(target);
+      const kind = targetNode ? "node" : exitNames.has(target) ? "exit" : "missing";
+      edges.push({ from: id, on: path, target, kind });
+      transitions.push({
+        on: path,
+        target,
+        targetLabel: targetNode ? nodeLabel(targetNode) : target,
+        kind,
+        async: parameter.isAsync === true || undefined,
+      });
+    });
 
     const subflowId = flowIdFromUrl(asString(spec.url));
     return {
@@ -405,11 +432,17 @@ export function applyFlowEdits(flowValue: unknown, edits: FlowEditOperation[]): 
   }
 
   const validation = validateFlowStructure(flow);
+  const baseline = validateFlowStructure(original);
+  const issueKey = (issue: FlowIssue) => `${issue.code}|${issue.message}|${issue.path ?? ""}`;
+  const baselineKeys = new Set(baseline.errors.map(issueKey));
+  const newErrors = validation.errors.filter((issue) => !baselineKeys.has(issueKey(issue)));
   return {
     flow,
     patch: { nodes: asArray(flow.nodes) },
     operations: applied,
     validation,
+    newErrors,
+    preexistingErrors: baseline.errors,
     diff: diffFlowLogic(original, flow),
   };
 }
@@ -691,10 +724,9 @@ function resolveTransitionTarget(flow: JsonObject, selector: string): { id: stri
 function transitionParameters(nodes: JsonObject[]): Array<{ node: JsonObject; name: string; parameter: JsonObject }> {
   const output: Array<{ node: JsonObject; name: string; parameter: JsonObject }> = [];
   for (const node of nodes) {
-    for (const [name, value] of Object.entries(asObject(node.parameters))) {
-      const parameter = asObject(value);
-      if (asString(parameter.type) === "Transition") output.push({ node, name, parameter });
-    }
+    walkParameters(asObject(node.parameters), (parameter, path) => {
+      if (asString(parameter.type) === "Transition") output.push({ node, name: path, parameter });
+    });
   }
   return output;
 }

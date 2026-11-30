@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,7 +22,7 @@ import { CliError, EXIT, EXIT_DESCRIPTIONS } from "./exit-codes.js";
 import { addGlobalFlags, normalizeAliases } from "./global-flags.js";
 import { emit, type GlobalFlags } from "./output.js";
 import { findSubcommand, serializeCommand } from "./schema.js";
-import { enforceTenantGuard, tenantGuardStatus } from "./tenant-guard.js";
+import { enforceTenantGuard, whoamiPayload } from "./tenant-guard.js";
 
 const VERSION = "0.2.0";
 
@@ -31,7 +32,8 @@ function buildProgram(): Command {
   program
     .name("evov")
     .description(
-      "CLI for Evo Voice (evovoice.io). Reads run freely; production writes are two-phase (exit 11 → `evov confirm <token>`).",
+      "CLI for Evo Voice (evovoice.io). Reads run freely; production writes are two-phase (exit 11 → `evov confirm <token>`). " +
+        "Name the tenant per call with --account-name/--account-id (or EVO_VOICE_ACCOUNT) to skip the idle tenant check.",
     )
     .version(VERSION)
     .showHelpAfterError();
@@ -56,23 +58,13 @@ function buildProgram(): Command {
 
   // Top-level shortcut: `evov whoami` mirrors `evov auth whoami`.
   addGlobalFlags(program.command("whoami"))
-    .description("Print active env + account + user (shortcut for `evov auth whoami`)")
+    .description("Print active env + tenant + user (shortcut for `evov auth whoami`)")
     .action(async (_opts, command: Command) => {
       const { loadConfig, resolveActiveEnv } = await import("./config.js");
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as ("prod" | "staging" | undefined));
-      const guard = tenantGuardStatus(cfg, env.name, env.profile);
-      emit({
-        env: env.name,
-        baseUrl: env.profile.baseUrl,
-        user: env.profile.user ?? null,
-        accountId: env.profile.accountId ?? null,
-        accountName: env.profile.accountName ?? null,
-        accountChangedAt: env.profile.accountChangedAt ?? null,
-        authenticated: !!env.profile.cookies && Object.keys(env.profile.cookies).length > 0,
-        tenantGuard: guard,
-      }, globals);
+      emit(whoamiPayload(cfg, env), globals);
     });
 
   addGlobalFlags(program.command("schema [path...]"))
@@ -124,7 +116,17 @@ export function handleError(err: unknown): never {
 }
 
 const invokedAsMain = process.argv[1]
-  ? pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
+  ? (() => {
+      // realpath so the check survives npm-link junctions/symlinks, where
+      // argv[1] is the link path but import.meta.url is the resolved path
+      let argvPath = path.resolve(process.argv[1]);
+      try {
+        argvPath = fs.realpathSync(argvPath);
+      } catch {
+        // keep unresolved path if realpath fails (e.g. file removed mid-run)
+      }
+      return pathToFileURL(argvPath).href === import.meta.url;
+    })()
   : false;
 if (invokedAsMain) main(process.argv).catch(handleError);
 

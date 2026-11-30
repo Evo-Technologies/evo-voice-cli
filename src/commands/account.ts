@@ -1,16 +1,17 @@
 import { Command } from "commander";
 
+import { describeNoMatch, findAccounts, refreshAccounts } from "../accounts.js";
+import { requireSession } from "../auth-session.js";
 import {
   loadConfig,
   requireAuthenticated,
   resolveActiveEnv,
-  saveConfig,
-  setEnvProfile,
+  updateConfig,
   type EnvName,
 } from "../config.js";
 import { CliError, EXIT } from "../exit-codes.js";
 import { addGlobalFlags } from "../global-flags.js";
-import { getAuthStatus, ssFetch } from "../http.js";
+import { ssFetch } from "../http.js";
 import { emit, printBanner, type GlobalFlags } from "../output.js";
 import {
   configureTenantGuard,
@@ -43,20 +44,13 @@ export function buildAccountCommand(): Command {
     .description("List accounts the current user can access in the active env")
     .action(async (_opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
-      const cfg = loadConfig();
-      const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
-      printBanner(env, globals, prof.user);
+      const env = resolveActiveEnv(loadConfig(), globals.env as EnvName | undefined);
+      requireAuthenticated(env);
+      printBanner(env, globals);
 
-      // Source of truth: /auth/status returns the user's authorised account list.
-      const status = await getAuthStatus(env.profile.baseUrl, prof.cookies);
-      const ids = status.accountIds ?? [];
-      const names = status.accountNames ?? [];
-      const rows = ids.map((id, i) => ({
-        id,
-        name: names[i] ?? "(unnamed)",
-        active: id === env.profile.accountId,
-      }));
+      // Source of truth: /auth/status returns the user's authorised account list (also refreshes the cache).
+      const accounts = await refreshAccounts(env.name, globals);
+      const rows = accounts.map((a) => ({ id: a.id, name: a.name, active: a.id === env.profile.accountId }));
       emit(rows, { ...globals, emptyExit: true });
     });
 
@@ -67,7 +61,7 @@ export function buildAccountCommand(): Command {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
       printBanner(env, globals, prof.user);
 
       const accountId = id ?? env.profile.accountId;
@@ -76,7 +70,7 @@ export function buildAccountCommand(): Command {
       }
       const res = await ssFetch<AccountInfo>("GET", `/accounts/${encodeURIComponent(accountId)}`, {
         baseUrl: env.profile.baseUrl,
-        cookies: prof.cookies,
+        auth: prof.auth,
       });
       emit(res.data, globals);
     });
@@ -86,35 +80,32 @@ export function buildAccountCommand(): Command {
     .description("Set the active account inside the current env (no API write)")
     .action(async (nameOrId: string, _opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
-      const cfg = loadConfig();
-      const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const env = resolveActiveEnv(loadConfig(), globals.env as EnvName | undefined);
+      requireAuthenticated(env);
 
-      // Fetch the user's account list to validate.
-      const status = await getAuthStatus(env.profile.baseUrl, prof.cookies);
-      const ids = status.accountIds ?? [];
-      const names = status.accountNames ?? [];
-
-      let idx = ids.indexOf(nameOrId);
-      if (idx === -1) idx = names.findIndex((n) => n?.toLowerCase() === nameOrId.toLowerCase());
-      if (idx === -1) {
+      // Validate against the user's account list (renews the session if needed).
+      const accounts = await refreshAccounts(env.name, globals);
+      const matches = findAccounts(accounts, { by: "either", value: nameOrId });
+      if (matches.length === 0) throw new CliError(EXIT.USAGE, describeNoMatch(accounts, nameOrId));
+      if (matches.length > 1) {
         throw new CliError(
           EXIT.USAGE,
-          `"${nameOrId}" is not in this user's accessible accounts. Available:\n` +
-            ids.map((id, i) => `  - ${names[i]}  (${id})`).join("\n"),
+          `"${nameOrId}" matches ${matches.length} accounts; use the id:\n` +
+            matches.map((a) => `  - ${a.name}  (${a.id})`).join("\n"),
         );
       }
 
+      // Reload under the lock: the call above may have renewed and saved the session cookies.
       const newProf = {
-        ...env.profile,
-        accountId: ids[idx],
-        accountName: names[idx],
+        accountId: matches[0].id,
+        accountName: matches[0].name,
         accountChangedAt: new Date().toISOString(),
         tenantConfirmedAt: undefined,
         lastTenantActivityAt: undefined,
       };
-      const newCfg = setEnvProfile(cfg, env.name, newProf);
-      saveConfig(newCfg);
+      updateConfig((cfg) => {
+        cfg.envs[env.name] = { ...(cfg.envs[env.name] ?? env.profile), ...newProf };
+      });
 
       emit({
         env: env.name,

@@ -1,169 +1,315 @@
 import fs from "node:fs";
 import readline from "node:readline";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 
+import { describeNoMatch, findAccounts, saveAccountsCache } from "../accounts.js";
+import { AuthSession, sessionFor } from "../auth-session.js";
 import {
   ENV_DEFAULTS,
+  authModeOf,
   credentialsPath,
+  hasCredentials,
   loadConfig,
+  loginInstruction,
+  loginUserOf,
   redactCookies,
   resolveActiveEnv,
-  saveConfig,
-  setEnvProfile,
+  defaultEnvName,
+  updateConfig,
+  type AccountRef,
+  type AuthMode,
   type EnvName,
-  type ConfigFile,
+  type EnvProfile,
 } from "../config.js";
 import { CliError, EXIT } from "../exit-codes.js";
 import { addGlobalFlags } from "../global-flags.js";
-import { getAuthStatus, postCredentials } from "../http.js";
+import { accountsFromStatus, basicSignIn, getAuthStatus, postCredentials, type AuthStatusResponse } from "../http.js";
 import { emit, type GlobalFlags } from "../output.js";
-import { tenantGuardStatus } from "../tenant-guard.js";
+import { passwordStore } from "../secrets.js";
+import { whoamiPayload } from "../tenant-guard.js";
 
 interface LoginOpts {
   user?: string;
   password?: string;
-  env?: string;
-  accountId?: string;
-  accountName?: string;
+  mode?: AuthMode;
+  savePassword?: boolean;
 }
 
+type TenantFields = Pick<
+  EnvProfile,
+  "accountId" | "accountName" | "accountChangedAt" | "tenantConfirmedAt" | "lastTenantActivityAt"
+>;
+
 export function buildAuthCommand(): Command {
-  const cmd = new Command("auth").description("Manage Evo Voice credentials (cookie-based)");
+  const cmd = new Command("auth").description("Sign in to Evo Voice (cookie or Basic auth; password kept in the OS credential store)");
 
   addGlobalFlags(cmd.command("login"))
-    .description("Sign in to an env (prod|staging), pick an account, persist cookies")
-    .option("--user <email>", "Email address / username")
-    .option("--password <pw>", "Password (use - to read from stdin)")
+    .description(
+      "Sign in to an env (prod|staging). Saves the password in the OS credential store so expired sessions renew themselves. " +
+        "Never requires picking a tenant: keeps the previous one, or none.",
+    )
+    .option("--user <email>", "Email address / username (default: the user saved for this env)")
+    .option("--password <pw>", "Password. Prefer the prompt or `-` (stdin): a flag value lands in shell history and process lists")
+    .addOption(
+      new Option("--mode <mode>", "cookie: session cookies, renewed automatically (default). basic: Basic auth header on every request")
+        .choices(["cookie", "basic"]),
+    )
+    .option("--no-save-password", "Don't save the password; expired sessions then need a manual login")
     .action(async (opts: LoginOpts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags & LoginOpts>();
-      const envName = (globals.env as EnvName | undefined) ?? loadConfig().activeEnv;
-      assertEnvName(envName);
-
       const cfg = loadConfig();
+      const envName = (globals.env as EnvName | undefined) ?? defaultEnvName(cfg);
+      assertEnvName(envName);
+      const existing = cfg.envs[envName];
       const baseUrl = ENV_DEFAULTS[envName].baseUrl;
-      const user = await resolveUser(opts.user, !!globals.noInput);
+      const mode: AuthMode = opts.mode ?? (existing ? authModeOf(existing) : "cookie");
+
+      const store = passwordStore();
+      const wantSave = opts.savePassword !== false;
+      const canSave = wantSave && store.available();
+      if (mode === "basic" && !canSave && !process.env.EVO_VOICE_PASSWORD) {
+        throw new CliError(
+          EXIT.CONFIG,
+          "Basic mode sends the password with every request, so it has to be stored, but " +
+            (wantSave ? "the OS credential store is not available here" : "--no-save-password was given") +
+            ". Set EVO_VOICE_PASSWORD for this environment, or use --mode cookie.",
+        );
+      }
+
+      const user = await resolveUser(opts.user, existing ? loginUserOf(existing) : undefined, !!globals.noInput);
       const password = await resolvePassword(opts.password, !!globals.noInput);
 
-      const cookies = await postCredentials(baseUrl, user, password);
-      if (!cookies["ss-id"] && !cookies["ss-pid"]) {
+      const cookies = mode === "basic"
+        ? await basicSignIn(baseUrl, user, password)
+        : await postCredentials(baseUrl, user, password);
+      if (mode === "cookie" && !cookies["ss-id"] && !cookies["ss-pid"]) {
         throw new CliError(EXIT.AUTH, "Login did not return ss-id/ss-pid cookies. Check credentials.");
       }
 
-      const status = await getAuthStatus(baseUrl, cookies);
+      const auth = new AuthSession({
+        env: envName, baseUrl, mode, loginUser: user, cookies, password, persist: false, quiet: true,
+        sessionOpen: mode === "basic",
+      });
+      const status = await getAuthStatus(baseUrl, auth);
       if (!status.isAuthenticated) {
         throw new CliError(EXIT.AUTH, "Login appeared to succeed but /auth/status reports unauthenticated.");
       }
-      const accountIds = status.accountIds ?? [];
-      const accountNames = status.accountNames ?? [];
-
-      const picked = pickAccount(accountIds, accountNames, globals.accountId, globals.accountName, !!globals.noInput);
-
+      const accounts = accountsFromStatus(status);
       const now = new Date().toISOString();
-      const newCfg: ConfigFile = setEnvProfile(cfg, envName, {
+      const { tenant, source } = chooseTenant(accounts, existing, globals, now);
+
+      let passwordSaved = false;
+      if (canSave) {
+        try {
+          store.set(envName, user, password);
+          passwordSaved = true;
+        } catch {
+          passwordSaved = false;
+        }
+      } else if (!wantSave) {
+        store.remove(envName, user);
+      }
+      const previousUser = existing ? loginUserOf(existing) : undefined;
+      if (previousUser && previousUser.toLowerCase() !== user.toLowerCase()) store.remove(envName, previousUser);
+      if (mode === "basic" && !passwordSaved && !process.env.EVO_VOICE_PASSWORD) {
+        throw new CliError(EXIT.CONFIG, "Could not save the password in the OS credential store, which Basic mode needs. Use --mode cookie or set EVO_VOICE_PASSWORD.");
+      }
+
+      const profile: EnvProfile = {
+        ...(existing ?? {}),
         baseUrl,
         user: status.emailAddress ?? user,
-        cookies,
-        accountId: picked?.id,
-        accountName: picked?.name,
-        accountChangedAt: now,
-        tenantConfirmedAt: picked ? now : undefined,
-        lastTenantActivityAt: picked ? now : undefined,
+        loginUser: user,
+        authMode: mode,
+        accounts,
+        accountsFetchedAt: now,
+        ...tenant,
+      };
+      if (mode === "cookie") profile.cookies = auth.cookies;
+      else delete profile.cookies;
+      updateConfig((latest) => {
+        latest.envs[envName] = profile;
       });
-      saveConfig(newCfg);
 
       emit({
         authenticated: true,
         env: envName,
         baseUrl,
-        user: status.emailAddress ?? user,
-        accountId: picked?.id ?? null,
-        accountName: picked?.name ?? null,
-        availableAccounts: accountIds.map((id, i) => ({ id, name: accountNames[i] })),
+        user: profile.user,
+        authMode: mode,
+        passwordSaved,
+        account: tenant.accountId ? { id: tenant.accountId, name: tenant.accountName } : null,
+        tenantSource: source,
+        accountCount: accounts.length,
+        next: loginNextStep(source, tenant, accounts.length, mode, passwordSaved),
         path: credentialsPath(),
       }, globals);
     });
 
   addGlobalFlags(cmd.command("status"))
-    .description("Show current env, account, and verify the session still works")
+    .description("Verify the session works (renewing it with the saved password if it expired)")
     .action(async (_opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
+      const profile = env.profile;
+      const mode = authModeOf(profile);
+      const loginUser = loginUserOf(profile);
+      const passwordSaved = loginUser ? passwordStore().get(env.name, loginUser) !== undefined : false;
 
-      if (!env.profile.cookies) {
+      if (!hasCredentials(profile, env.name)) {
         emit({
           authenticated: false,
           env: env.name,
-          baseUrl: env.profile.baseUrl,
-          error: `No cookies stored for env "${env.name}". Run: evov auth login --env ${env.name}`,
+          baseUrl: profile.baseUrl,
+          authMode: mode,
+          passwordSaved,
+          error: `Not signed in to ${env.name}. ${loginInstruction(env.name)}`,
         }, globals);
-        process.exit(EXIT.AUTH);
+        throw new CliError(EXIT.AUTH, "");
       }
 
-      let ok = true;
+      const auth = sessionFor(env, globals);
+      let status: AuthStatusResponse | undefined;
       let error: string | undefined;
-      let status;
       try {
-        status = await getAuthStatus(env.profile.baseUrl, env.profile.cookies);
-        if (!status.isAuthenticated) {
-          ok = false;
-          error = "Session expired. Run `evov auth login`.";
-        }
+        status = await getAuthStatus(profile.baseUrl, auth);
+        if (!status.isAuthenticated) error = `Session is not valid. ${loginInstruction(env.name)}`;
       } catch (err) {
-        ok = false;
         error = err instanceof Error ? err.message : String(err);
       }
+      const ok = !error;
+      if (ok && status) saveAccountsCache(env.name, accountsFromStatus(status));
+
       emit({
         authenticated: ok,
         env: env.name,
-        baseUrl: env.profile.baseUrl,
-        user: env.profile.user,
-        accountId: env.profile.accountId ?? null,
-        accountName: env.profile.accountName ?? null,
-        cookies: redactCookies(env.profile.cookies),
-        ...(status?.accountIds ? { availableAccounts: status.accountIds.map((id, i) => ({ id, name: status?.accountNames?.[i] })) } : {}),
+        baseUrl: profile.baseUrl,
+        user: profile.user,
+        authMode: mode,
+        passwordSaved,
+        passwordFromEnv: !!process.env.EVO_VOICE_PASSWORD,
+        renewed: auth.wasRenewed,
+        accountId: profile.accountId ?? null,
+        accountName: profile.accountName ?? null,
+        accountCount: status?.accountIds?.length ?? null,
+        ...(mode === "cookie" ? { cookies: redactCookies(auth.cookies) } : {}),
         ...(error ? { error } : {}),
       }, globals);
-      if (!ok) process.exit(EXIT.AUTH);
+      if (!ok) throw new CliError(EXIT.AUTH, "");
     });
 
   addGlobalFlags(cmd.command("whoami"))
-    .description("Print the active env + account + user (no API call). Run this often.")
+    .description("Print the active env + tenant + user (no API call unless a tenant is pinned). Run this often.")
     .action((_opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
       const cfg = loadConfig();
-      const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const guard = tenantGuardStatus(cfg, env.name, env.profile);
-      emit({
-        env: env.name,
-        baseUrl: env.profile.baseUrl,
-        user: env.profile.user ?? null,
-        accountId: env.profile.accountId ?? null,
-        accountName: env.profile.accountName ?? null,
-        accountChangedAt: env.profile.accountChangedAt ?? null,
-        authenticated: !!env.profile.cookies && Object.keys(env.profile.cookies).length > 0,
-        tenantGuard: guard,
-      }, globals);
+      emit(whoamiPayload(cfg, resolveActiveEnv(cfg, globals.env as EnvName | undefined)), globals);
     });
 
   addGlobalFlags(cmd.command("logout"))
-    .description("Clear stored cookies for an env (default: active env)")
+    .description("Clear stored cookies and the saved password for an env (default: active env)")
     .action((_opts, command: Command) => {
       const globals = command.optsWithGlobals<GlobalFlags>();
-      const cfg = loadConfig();
-      const envName = (globals.env as EnvName | undefined) ?? cfg.activeEnv;
+      const envName = (globals.env as EnvName | undefined) ?? defaultEnvName(loadConfig());
       assertEnvName(envName);
 
-      const prof = cfg.envs[envName];
-      const newProf = { ...(prof ?? { baseUrl: ENV_DEFAULTS[envName].baseUrl }) };
-      delete newProf.cookies;
-      const newCfg = setEnvProfile(cfg, envName, newProf);
-      saveConfig(newCfg);
+      let passwordRemoved = false;
+      updateConfig((cfg) => {
+        const prof = cfg.envs[envName];
+        const loginUser = prof ? loginUserOf(prof) : undefined;
+        passwordRemoved = loginUser ? passwordStore().remove(envName, loginUser) : false;
+        const newProf: EnvProfile = { ...(prof ?? { baseUrl: ENV_DEFAULTS[envName].baseUrl }) };
+        delete newProf.cookies;
+        delete newProf.loginUser; // Basic mode counts as signed in while loginUser is set.
+        cfg.envs[envName] = newProf;
+      });
 
-      emit({ loggedOut: true, env: envName }, globals);
+      emit({ loggedOut: true, env: envName, passwordRemoved }, globals);
     });
 
   return cmd;
+}
+
+/**
+ * Tenant after login: an explicit --account-name/--account-id, else the
+ * previous active tenant if this user can still access it, else the only
+ * account, else none. Never fails because several accounts are accessible;
+ * tenants are picked per command or with `evov account use`.
+ */
+function chooseTenant(
+  accounts: AccountRef[],
+  existing: EnvProfile | undefined,
+  globals: GlobalFlags,
+  now: string,
+): { tenant: TenantFields; source: "flag" | "kept" | "only-account" | "none" } {
+  const requested = globals.accountId
+    ? { by: "id" as const, value: globals.accountId }
+    : globals.accountName
+      ? { by: "name" as const, value: globals.accountName }
+      : undefined;
+  if (requested) {
+    const matches = findAccounts(accounts, requested);
+    if (matches.length === 0) throw new CliError(EXIT.USAGE, describeNoMatch(accounts, requested.value));
+    if (matches.length > 1) {
+      throw new CliError(
+        EXIT.USAGE,
+        `"${requested.value}" matches ${matches.length} accounts; use --account-id:\n` +
+          matches.map((a) => `  - ${a.name}  (${a.id})`).join("\n"),
+      );
+    }
+    const pick = matches[0];
+    return {
+      tenant: { accountId: pick.id, accountName: pick.name, accountChangedAt: now, tenantConfirmedAt: now, lastTenantActivityAt: now },
+      source: "flag",
+    };
+  }
+  const previous = existing?.accountId ? accounts.find((a) => a.id === existing.accountId) : undefined;
+  if (previous && existing) {
+    return {
+      tenant: {
+        accountId: previous.id,
+        accountName: previous.name,
+        accountChangedAt: existing.accountChangedAt,
+        tenantConfirmedAt: existing.tenantConfirmedAt,
+        lastTenantActivityAt: existing.lastTenantActivityAt,
+      },
+      source: "kept",
+    };
+  }
+  if (accounts.length === 1) {
+    const only = accounts[0];
+    return {
+      tenant: { accountId: only.id, accountName: only.name, accountChangedAt: now, tenantConfirmedAt: now, lastTenantActivityAt: now },
+      source: "only-account",
+    };
+  }
+  return {
+    tenant: { accountId: undefined, accountName: undefined, accountChangedAt: undefined, tenantConfirmedAt: undefined, lastTenantActivityAt: undefined },
+    source: "none",
+  };
+}
+
+function loginNextStep(
+  source: "flag" | "kept" | "only-account" | "none",
+  tenant: TenantFields,
+  accountCount: number,
+  mode: AuthMode,
+  passwordSaved: boolean,
+): string {
+  const parts: string[] = [];
+  if (source === "none") {
+    parts.push(
+      `No active tenant selected (${accountCount} accessible). Pass --account-name "<name>" on each command, ` +
+        "or run `evov account use \"<name>\"` to set one.",
+    );
+  } else if (source === "kept") {
+    parts.push(`Kept the previous active tenant ${tenant.accountName}.`);
+  }
+  if (mode === "cookie" && !passwordSaved) {
+    parts.push("Password not saved: when this session expires you will need to run `evov auth login` again.");
+  }
+  return parts.join(" ") || "Ready.";
 }
 
 function assertEnvName(name: string): asserts name is EnvName {
@@ -172,14 +318,19 @@ function assertEnvName(name: string): asserts name is EnvName {
   }
 }
 
-async function resolveUser(flag: string | undefined, noInput: boolean): Promise<string> {
+async function resolveUser(flag: string | undefined, saved: string | undefined, noInput: boolean): Promise<string> {
   if (flag && flag.trim().length > 0) return flag.trim();
   if (process.env.EVO_VOICE_USER) return process.env.EVO_VOICE_USER;
-  if (noInput) throw new CliError(EXIT.USAGE, "No --user provided and --no-input set");
-  if (!process.stdin.isTTY) {
-    throw new CliError(EXIT.USAGE, "No --user provided; stdin is not a TTY for prompting");
+  if (noInput || !process.stdin.isTTY) {
+    if (saved) return saved;
+    throw new CliError(EXIT.USAGE, noInput
+      ? "No --user provided and --no-input set"
+      : "No --user provided; stdin is not a TTY for prompting");
   }
-  return promptLine("Email / username: ");
+  const answer = await promptLine(saved ? `Email / username [${saved}]: ` : "Email / username: ");
+  if (answer) return answer;
+  if (saved) return saved;
+  throw new CliError(EXIT.USAGE, "A username is required");
 }
 
 async function resolvePassword(flag: string | undefined, noInput: boolean): Promise<string> {
@@ -192,7 +343,10 @@ async function resolvePassword(flag: string | undefined, noInput: boolean): Prom
   if (process.env.EVO_VOICE_PASSWORD) return process.env.EVO_VOICE_PASSWORD;
   if (noInput) throw new CliError(EXIT.USAGE, "No --password provided and --no-input set");
   if (!process.stdin.isTTY) {
-    throw new CliError(EXIT.USAGE, "No --password provided; stdin is not a TTY for prompting");
+    throw new CliError(
+      EXIT.USAGE,
+      "No password provided and stdin is not a TTY. Run `evov auth login` in a normal terminal window so it can prompt.",
+    );
   }
   return promptLineHidden("Password: ");
 }
@@ -222,9 +376,9 @@ function promptLineHidden(prompt: string): Promise<string> {
           process.stderr.write("\n");
           resolve(buf);
           return;
-        } else if (c === "") {
+        } else if (c === "\u0003") {
           process.exit(EXIT.USAGE);
-        } else if (c === "" || c === "\b") {
+        } else if (c === "\u007f" || c === "\b") {
           buf = buf.slice(0, -1);
         } else {
           buf += c;
@@ -233,49 +387,4 @@ function promptLineHidden(prompt: string): Promise<string> {
     };
     stdin.on("data", onData);
   });
-}
-
-function pickAccount(
-  ids: string[],
-  names: string[],
-  byId: string | undefined,
-  byName: string | undefined,
-  noInput: boolean,
-): { id: string; name: string } | undefined {
-  if (ids.length === 0) return undefined;
-  if (byId) {
-    const idx = ids.indexOf(byId);
-    if (idx === -1) {
-      throw new CliError(
-        EXIT.USAGE,
-        `Account id "${byId}" is not in this user's accessible accounts. Available:\n` +
-          ids.map((id, i) => `  - ${id}  ${names[i] ?? ""}`).join("\n"),
-      );
-    }
-    return { id: ids[idx], name: names[idx] };
-  }
-  if (byName) {
-    const idx = names.findIndex((n) => n?.toLowerCase() === byName.toLowerCase());
-    if (idx === -1) {
-      throw new CliError(
-        EXIT.USAGE,
-        `Account name "${byName}" is not in this user's accessible accounts. Available:\n` +
-          names.map((n, i) => `  - ${n}  (${ids[i]})`).join("\n"),
-      );
-    }
-    return { id: ids[idx], name: names[idx] };
-  }
-  if (ids.length === 1) return { id: ids[0], name: names[0] };
-  if (noInput) {
-    throw new CliError(
-      EXIT.USAGE,
-      `Multiple accounts available; pass --account-name or --account-id. Available:\n` +
-        names.map((n, i) => `  - ${n}  (${ids[i]})`).join("\n"),
-    );
-  }
-  throw new CliError(
-    EXIT.USAGE,
-    `Multiple accounts available. Re-run with --account-name "<name>" (or --account-id):\n` +
-      names.map((n, i) => `  - ${n}  (${ids[i]})`).join("\n"),
-  );
 }

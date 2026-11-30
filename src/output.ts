@@ -147,7 +147,13 @@ export function readBodyFromFlag(flag: string): unknown {
   try {
     return JSON.parse(raw);
   } catch (err) {
-    throw new CliError(EXIT.USAGE, `Body is not valid JSON: ${(err as Error).message}`);
+    // Never echo the input: V8's message quotes the start of it, and a mistaken
+    // path could point at a secret file.
+    const position = /position (\d+)/.exec((err as Error).message)?.[1];
+    throw new CliError(
+      EXIT.USAGE,
+      `Body is not valid JSON${position ? ` (error at character ${position})` : ""}. Its content is not shown.`,
+    );
   }
 }
 
@@ -178,7 +184,8 @@ export function printBanner(env: ResolvedEnv, ctx: GlobalFlags, user?: string): 
       : `${ANSI.yellow}${tag}${ANSI.reset}`;
 
   const accountStr = env.profile.accountName
-    ? `acct=${env.profile.accountName}${env.profile.accountId ? ` (${env.profile.accountId.slice(0, 6)}…)` : ""}`
+    ? `acct=${env.profile.accountName}${env.profile.accountId ? ` (${env.profile.accountId.slice(0, 6)}…)` : ""}` +
+      (env.pinned ? ` [pinned by ${env.pinned.source}]` : "")
     : "acct=(none)";
   const userStr = user ?? env.profile.user ?? "(unknown)";
   const baseHost = (() => {

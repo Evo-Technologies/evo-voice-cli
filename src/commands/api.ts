@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { Command, Option } from "commander";
 
+import { requireSession } from "../auth-session.js";
 import {
   loadConfig,
-  requireAuthenticated,
   resolveActiveEnv,
   type EnvName,
 } from "../config.js";
@@ -121,7 +121,7 @@ export function buildApiCommand(): Command {
 
       const cfg = loadConfig();
       const env = resolveActiveEnv(cfg, globals.env as EnvName | undefined);
-      const prof = requireAuthenticated(env);
+      const prof = requireSession(env, globals);
 
       if (globals.dryRun) {
         const plannedBody = isMultipart(body)
@@ -147,7 +147,7 @@ export function buildApiCommand(): Command {
         if (opts.download) {
           const res = await ssDownload(path, {
             baseUrl: env.profile.baseUrl,
-            cookies: prof.cookies,
+            auth: prof.auth,
             query,
           });
           writeBinaryOut(globals.out!, res.data, globals);
@@ -155,7 +155,7 @@ export function buildApiCommand(): Command {
         }
         const res = await ssFetch(method, path, {
           baseUrl: env.profile.baseUrl,
-          cookies: prof.cookies,
+          auth: prof.auth,
           query,
         });
         emit(res.data, globals);
@@ -169,7 +169,7 @@ export function buildApiCommand(): Command {
 
       const accountName = env.profile.accountName ?? "(unknown account)";
       const bodyKeys = body && typeof body === "object" ? Object.keys(body as Record<string, unknown>) : [];
-      const result = await executeWrite(env, prof.cookies, {
+      const result = await executeWrite(env, prof.auth, {
         method: method as "POST" | "PATCH" | "PUT" | "DELETE",
         path,
         query,
