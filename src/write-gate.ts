@@ -92,8 +92,9 @@ export async function executeWrite<T = unknown>(
       ...(action.approval ? { approval: action.approval } : {}),
     };
 
-    // Emit phase-1 JSON to stdout (so agents can parse).
-    emit(payload, { ...ctx, out: undefined, plain: false });
+    // Emit phase-1 JSON to stdout (so agents can parse). --select is for the command's
+    // result, not this reply: applied here it drops the token, and the caller can't confirm.
+    emit(payload, { ...ctx, out: undefined, plain: false, select: undefined });
 
     // Human-readable copy to stderr.
     if (!ctx.quiet) {

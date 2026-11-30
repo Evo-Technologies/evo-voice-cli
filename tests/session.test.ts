@@ -136,6 +136,41 @@ describe("executeWrite (the two-phase gate)", () => {
     stdoutSpy.mockRestore();
     stderrSpy.mockRestore();
   });
+
+  it("on prod — keeps the token in the confirm reply when --select trims the result", async () => {
+    // --select names fields of the command's result. Applied to the confirm reply it left
+    // {} on stdout: no token, so nothing could confirm the write (the product expert's
+    // gateway, 30 Nov 2026: `endpoint regenerate-sip-password <id> --select id,displayName`).
+    seedConfig("prod");
+    const env = {
+      name: "prod" as const,
+      profile: {
+        baseUrl: ENV_DEFAULTS.prod.baseUrl,
+        cookies: { "ss-id": "abc" },
+        accountName: "Acme Corp",
+        accountId: "acc1",
+      },
+    };
+    const stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await expect(
+      executeWrite(env, cookieAuth(env.name, env.profile.cookies), {
+        method: "PATCH",
+        path: "/endpoints/sip/e1/password",
+        summary: "Regenerate SIP password for endpoint e1 on Acme Corp",
+      }, { select: "id,displayName,userMode", quiet: true }),
+    ).rejects.toMatchObject({ code: EXIT.CONFIRMATION_REQUIRED });
+
+    const reply = JSON.parse(stdoutSpy.mock.calls.map((c) => String(c[0])).join("")) as Record<string, unknown>;
+    expect(reply.requiresConfirmation).toBe(true);
+    expect(String(reply.token)).toMatch(/^[A-Za-z0-9_-]{6,}$/);
+    const pf = JSON.parse(fs.readFileSync(pendingPath(), "utf8")) as { actions: Record<string, unknown> };
+    expect(Object.keys(pf.actions)).toEqual([reply.token]);
+
+    stdoutSpy.mockRestore();
+    stderrSpy.mockRestore();
+  });
 });
 
 describe("session active commands", () => {

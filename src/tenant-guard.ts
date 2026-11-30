@@ -288,7 +288,7 @@ function requireTenantConfirmation(status: TenantGuardStatus, globals: GlobalFla
     reason: status.reason,
     instruction: "Ask the user which tenant they intend, wait for their reply, then run `evov account confirm <exact-name-or-id>`.",
     delegatedInstruction: "If your task already names its tenant, do not ask: re-run the command with --account-name \"<that tenant>\" (or --account-id).",
-  }, { ...globals, out: undefined, plain: false });
+  }, { ...globals, out: undefined, plain: false, select: undefined }); // --select is for the command's result, not this reply
   if (!globals.quiet) {
     process.stderr.write(
       `${detail ? `${detail}\n` : ""}` +
