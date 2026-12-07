@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildAiSessionCommand } from "../src/commands/ai-session.js";
+import { buildComplianceCommand } from "../src/commands/compliance.js";
 import { buildCustomerCommand } from "../src/commands/customer.js";
 import { buildConfirmCommand } from "../src/commands/confirm.js";
 import { buildFileCommand } from "../src/commands/file.js";
@@ -579,5 +580,123 @@ describe("first-class API resource commands", () => {
     expect(url.pathname).toBe("/json/reply/ListLogEntries");
     expect(url.searchParams.get("accountIds")).toBe("acc-1");
     expect(url.searchParams.get("description")).toBe("saved");
+  });
+
+  it("lists Compliance Center records for the active account only, with their filters", async () => {
+    seedConfig();
+    // A fresh response each time: one can be read only once.
+    fetchMock.mockImplementation(async () => jsonResponse({ items: [{ id: "filing-1" }] }));
+
+    await run(buildComplianceCommand(), [
+      "filing", "list", "--status", "Draft", "--status", "ActionNeeded", "--kind", "TenDlc", "--customer-id", "cust-1", "--min-days-in-status", "7",
+    ]);
+    const filings = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(filings.pathname).toBe("/compliance/filings");
+    // A system administrator's list spans every account unless it names one.
+    expect(filings.searchParams.get("accountIds")).toBe("acc-1");
+    expect(filings.searchParams.get("statuses")).toBe("Draft,ActionNeeded");
+    expect(filings.searchParams.get("kind")).toBe("TenDlc");
+    expect(filings.searchParams.get("customerIds")).toBe("cust-1");
+    expect(filings.searchParams.get("minDaysInStatus")).toBe("7");
+
+    await run(buildComplianceCommand(), ["trust-product", "list", "--profile-id", "prof-1", "--kind", "A2PMessaging"]);
+    const products = new URL(String(fetchMock.mock.calls[1][0]));
+    expect(products.pathname).toBe("/compliance/trust-products");
+    expect(products.searchParams.get("accountIds")).toBe("acc-1");
+    expect(products.searchParams.get("profileIds")).toBe("prof-1");
+    expect(products.searchParams.get("kinds")).toBe("A2PMessaging");
+
+    await run(buildComplianceCommand(), ["filing", "validate", "filing-1"]);
+    expect(new URL(String(fetchMock.mock.calls[2][0])).pathname).toBe("/compliance/filings/filing-1/validate");
+    expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("GET");
+
+    await run(buildComplianceCommand(), ["quote", "--no-ein", "--daily-segments", "50", "--reuses-brand"]);
+    const quote = new URL(String(fetchMock.mock.calls[3][0]));
+    expect(quote.pathname).toBe("/compliance/quote");
+    expect(quote.searchParams.get("hasEin")).toBe("false");
+    expect(quote.searchParams.get("expectedDailySegments")).toBe("50");
+    expect(quote.searchParams.get("reusesBrand")).toBe("true");
+  });
+
+  it("starts and changes Compliance Center drafts, naming the account only where the API takes one", async () => {
+    seedConfig();
+    fetchMock.mockImplementation(async () => jsonResponse({ id: "new-1" }));
+    const body = (name: string, value: unknown): string => {
+      const file = path.join(tmpRoot, name);
+      fs.writeFileSync(file, JSON.stringify(value));
+      return file;
+    };
+    const sent = (call: number): { url: URL; method?: string; body: unknown } => {
+      const init = fetchMock.mock.calls[call][1] as RequestInit;
+      return { url: new URL(String(fetchMock.mock.calls[call][0])), method: init.method, body: init.body ? JSON.parse(String(init.body)) : undefined };
+    };
+
+    await run(buildComplianceCommand(), ["profile", "create", "-f", body("profile.json", { customerId: "cust-1" })]);
+    expect(sent(0)).toMatchObject({ method: "POST", body: { accountId: "acc-1", customerId: "cust-1" } });
+    expect(sent(0).url.pathname).toBe("/compliance/profiles");
+
+    // A trust product belongs to its profile's account: the body has no accountId.
+    await run(buildComplianceCommand(), ["trust-product", "create", "-f", body("product.json", { profileId: "prof-1", kind: "A2PMessaging" })]);
+    expect(sent(1).url.pathname).toBe("/compliance/trust-products");
+    expect(sent(1).body).toEqual({ profileId: "prof-1", kind: "A2PMessaging" });
+
+    await run(buildComplianceCommand(), ["campaign", "patch", "camp-1", "-f", body("campaign.json", { content: { useCase: "LOW_VOLUME" } })]);
+    expect(sent(2)).toMatchObject({ method: "PATCH", body: { content: { useCase: "LOW_VOLUME" } } });
+    expect(sent(2).url.pathname).toBe("/compliance/campaigns/camp-1");
+
+    // Deleting a draft is destructive: staging asks for --force.
+    await expect(run(buildComplianceCommand(), ["brand", "delete", "brand-1"])).rejects.toMatchObject({ code: EXIT.USAGE });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    await run(buildComplianceCommand(), ["brand", "delete", "brand-1", "--force"]);
+    expect(sent(3).method).toBe("DELETE");
+    expect(sent(3).url.pathname).toBe("/compliance/brands/brand-1");
+  });
+
+  it("holds a Compliance Center write for confirmation on production, as recorded", async () => {
+    seedConfig("prod");
+    const file = path.join(tmpRoot, "filing.json");
+    fs.writeFileSync(file, JSON.stringify({ customerId: "cust-1", kind: "TenDlc" }));
+
+    await expect(run(buildComplianceCommand(), ["filing", "create", "-f", file, "--quiet"]))
+      .rejects.toMatchObject({ code: EXIT.CONFIRMATION_REQUIRED });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const pending = JSON.parse(fs.readFileSync(pendingPath(), "utf8")) as { actions: Record<string, PendingAction> };
+    const action = Object.values(pending.actions)[0];
+    expect(action).toMatchObject({
+      method: "POST", path: "/compliance/filings", body: { accountId: "acc-1", customerId: "cust-1", kind: "TenDlc" },
+    });
+  });
+
+  it("submits an application only through confirmation, naming who accepts the fees", async () => {
+    seedConfig("prod");
+    const file = path.join(tmpRoot, "submit.json");
+    fs.writeFileSync(file, JSON.stringify({ acceptFees: true, acceptedByName: "Ann Lee", priceTableVersion: "2026-10-13" }));
+
+    await expect(run(buildComplianceCommand(), ["filing", "submit", "filing-1", "-f", file, "--quiet"]))
+      .rejects.toMatchObject({ code: EXIT.CONFIRMATION_REQUIRED });
+    expect(fetchMock).not.toHaveBeenCalled();
+    const pending = JSON.parse(fs.readFileSync(pendingPath(), "utf8")) as { actions: Record<string, PendingAction> };
+    const action = Object.values(pending.actions)[0];
+    expect(action).toMatchObject({
+      method: "POST", path: "/compliance/filings/filing-1/submit",
+      body: { acceptFees: true, acceptedByName: "Ann Lee", priceTableVersion: "2026-10-13" },
+    });
+    expect(action.summary).toContain("accepted by Ann Lee");
+    expect(action.summary).toContain("can't be undone");
+  });
+
+  it("asks for --force before submitting on staging, where nothing else stops it", async () => {
+    seedConfig();
+    const file = path.join(tmpRoot, "submit.json");
+    fs.writeFileSync(file, JSON.stringify({ acceptFees: true, acceptedByName: "Ann Lee", priceTableVersion: "2026-10-13" }));
+    await expect(run(buildComplianceCommand(), ["filing", "submit", "filing-1", "-f", file])).rejects.toMatchObject({ code: EXIT.USAGE });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("has no command for what follows a submitted application", () => {
+    const filing = buildComplianceCommand().commands.find((c) => c.name() === "filing");
+    // Cancelling, resuming and resubmitting are done in the dashboard.
+    expect(filing?.commands.map((c) => c.name()).sort()).toEqual(["create", "delete", "get", "list", "patch", "submit", "validate"]);
   });
 });

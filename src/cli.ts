@@ -9,6 +9,7 @@ import { buildAiSessionCommand } from "./commands/ai-session.js";
 import { buildApiCommand } from "./commands/api.js";
 import { buildAuthCommand } from "./commands/auth.js";
 import { buildConfirmCommand } from "./commands/confirm.js";
+import { buildComplianceCommand } from "./commands/compliance.js";
 import { buildCustomerCommand } from "./commands/customer.js";
 import { buildEndpointCommand } from "./commands/endpoint.js";
 import { buildEnvCommand } from "./commands/env.js";
@@ -48,6 +49,7 @@ function buildProgram(): Command {
   program.addCommand(buildEndpointCommand());
   program.addCommand(buildCustomerCommand());
   program.addCommand(buildFlowCommand());
+  program.addCommand(buildComplianceCommand());
   program.addCommand(buildFileCommand());
   program.addCommand(buildAiSessionCommand());
   program.addCommand(buildReportCommand());

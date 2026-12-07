@@ -16,6 +16,7 @@ Inspired by [`qbo-cli`](https://qbo-cli.com/) and modelled on its sibling [`bett
 | endpoint       | ✅ | Full filtering, get/create/patch/delete, numbers, SIP, schedules, caller ID, duplicates, Cogito |
 | customer       | ✅ | CRUD, hierarchy filters, inherited/test schedules, staging mode |
 | flow           | ✅ | CRUD/copy, compact logic/validation/diff, node metadata, backend and cross-account portable packages |
+| compliance     | ✅ | Compliance Center drafts: business profiles, trust products, 10DLC brands and campaigns, applications with validation, fees and submitting; prices and path quotes |
 | file           | ✅ | Metadata search/get, multipart upload/replace, patch/delete |
 | ai-session     | ✅ | CRUD, action apply/clear/delete, AI usage |
 | report         | ✅ | All report types, queue status/list/get, workbook download/delete |

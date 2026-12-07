@@ -299,6 +299,39 @@ evov sys dialing-permissions list|patch
 
 Reports are asynchronous: `run` returns a queued `ReportInfo`; poll `report list`/`report get`, then use `report download` once status is `Completed`.
 
+## compliance
+
+The Compliance Center: 10DLC, verified calls (SHAKEN/STIR), caller ID name (CNAM) and toll-free texting registrations.
+
+```bash
+evov compliance profile|trust-product|brand|campaign|filing list [filters]
+evov compliance profile|trust-product|brand|campaign|filing get <id>
+evov compliance profile|trust-product|brand|campaign|filing create -f body.json
+evov compliance profile|trust-product|brand|campaign|filing patch <id> -f body.json
+evov compliance profile|trust-product|brand|campaign|filing delete <id> --force   # --force only on staging
+
+evov compliance filing validate <id>            # every pre-submit check, and the fees
+evov compliance filing submit <id> -f body.json # accepts the fees and files it: can't be undone (--force on staging)
+evov compliance toll-free-verification list|get
+evov compliance prices                          # the fee table, the risks and the stages
+evov compliance quote [--no-ein] [--public-company] [--daily-segments <n>] [--use-case <code>] [--reuses-brand]
+```
+
+| Record | What it is | `create` body | `patch` body |
+|---|---|---|---|
+| `profile` | The business identity a registration is filed under | `{customerId}` (`accountId` defaults to the active account) | any of `{business, address, representative, secondRepresentative, removeSecondRepresentative}` |
+| `trust-product` | What a profile is registered for | `{profileId, kind}`; `kind` is `A2PMessaging`, `ShakenStir` or `Cnam` | `{a2PInformation}`, or `{cnamDisplayName}` on a CNAM product |
+| `brand` | The 10DLC brand on a profile's A2P product | `{trustProductId, pathAnswers}` | `{pathAnswers}` |
+| `campaign` | What a brand's numbers text, and how people opt in | `{brandId, customerId?}` | `{content}` |
+| `filing` | The application: what it creates or reuses, and its numbers | `{customerId, kind}`; `kind` is `TenDlc`, `ShakenStir`, `Cnam` or `TollFree` | any of `{profileId, trustProductId, brandId, campaignId, phoneNumberIds, tollFreeContent}` |
+
+- Every list is the active account's: it always sends `accountIds`, because a system administrator's list otherwise spans every account. Filters: `--customer-id`, `--status` (both repeatable), `--profile-id` (trust products, brands, toll-free verifications), `--brand-id` (campaigns), `--kind` (trust products: repeatable; filings: one), `--min-days-in-status` (filings).
+- Only drafts can be changed or deleted. A draft costs nothing and files nothing. A draft that others are built on is deleted after them: campaigns, then the brand, then the trust product, then the profile.
+- A section that is sent replaces the stored one (`business`, `address`, `representative`, `content`, `pathAnswers`). An empty string clears one of a filing's ids, and naming a campaign or brand fills in what it sits on.
+- `business.registrationNumber` (the EIN) is write-only: a read returns only `registrationNumberMasked`, its last four characters. A `business` section sent without it keeps the stored number; an empty string clears it.
+- **`filing submit` is the one step that isn't taken back.** It accepts the application's fees for the customer and files it with Twilio: the fees aren't refunded and what's filed stays filed. Body: `{acceptFees: true, acceptedByName, priceTableVersion}`, with the full name of the person accepting the fees and the `priceTableVersion` that `filing validate` quotes (the server refuses a version that's out of date, and an application with errors). Run `filing validate` first and show the person its fees. On production it goes through the confirmation gate like every write, and its summary names who accepts; on staging it needs `--force`.
+- What follows a submitted application isn't a command: cancelling, resuming, resubmitting, withdrawing a campaign and assigning an imported registration are done in the dashboard (Compliance → Applications). They remain reachable through `evov api` for an operator who means it.
+
 ## api
 
 ```
@@ -362,4 +395,4 @@ Exit 13 emits `{requiresTenantConfirmation:true, account, env, reason, instructi
 
 ## Coverage matrix
 
-First-class coverage is complete for auth, env, account, session, endpoint, customer, flow, file, AI session, report, integration, and system management. `api` supplies immediate coverage for internal callbacks and newly deployed routes. Use `evov schema [resource] --json` as the authoritative command reference.
+First-class coverage is complete for auth, env, account, session, endpoint, customer, flow, file, AI session, report, integration, and system management, and covers the Compliance Center's records from a draft to submitting it (what follows a submitted application is done in the dashboard). `api` supplies immediate coverage for internal callbacks and newly deployed routes. Use `evov schema [resource] --json` as the authoritative command reference.
