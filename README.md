@@ -16,6 +16,7 @@ Inspired by [`qbo-cli`](https://qbo-cli.com/) and modelled on its sibling [`bett
 | endpoint       | ✅ | Full filtering, get/create/patch/delete, numbers, SIP, schedules, caller ID, duplicates, Cogito |
 | customer       | ✅ | CRUD, hierarchy filters, inherited/test schedules, staging mode |
 | flow           | ✅ | CRUD/copy, compact logic/validation/diff, node metadata, backend and cross-account portable packages |
+| porting        | ✅ | Port numbers in through Twilio: portability, the carrier's bill, filing a request (sent once, never resent), and where it stands |
 | compliance     | ✅ | Compliance Center drafts: business profiles, trust products, 10DLC brands and campaigns, applications with validation, fees and submitting; prices and path quotes |
 | file           | ✅ | Metadata search/get, multipart upload/replace, patch/delete |
 | ai-session     | ✅ | CRUD, action apply/clear/delete, AI usage |
