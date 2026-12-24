@@ -301,6 +301,8 @@ export interface PendingAction {
   precondition?: RequestStateCheck;
   verification?: RequestStateCheck;
   responseFields?: string[];
+  /** Send it once: a server error is reported, never retried, because the write may have happened. */
+  once?: boolean;
   /** Created with an explicitly pinned tenant; the token itself binds env + account. */
   pinned?: boolean;
   /** EVO_VOICE_APPROVAL at phase 1 (e.g. "ticket:EVO-123"), carried into the audit log. */

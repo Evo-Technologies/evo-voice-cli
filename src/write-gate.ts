@@ -23,6 +23,8 @@ export interface WriteRequest {
   precondition?: RequestStateCheck;
   verification?: RequestStateCheck;
   responseFields?: string[];
+  /** Send it once: a server error is reported, never retried, because the write may have happened. */
+  once?: boolean;
   /** Human-readable summary of the request, with account name in plain prose. */
   summary: string;
 }
@@ -70,6 +72,7 @@ export async function executeWrite<T = unknown>(
       precondition: req.precondition,
       verification: req.verification,
       responseFields: req.responseFields,
+      once: req.once ? true : undefined,
       pinned: env.pinned ? true : undefined,
       approval: approvalRef(),
       action: `${req.method} ${req.path}`,
@@ -136,6 +139,7 @@ export async function executeWrite<T = unknown>(
     auth,
     query: req.query as Record<string, string | number | boolean | string[] | undefined> | undefined,
     body: req.body,
+    retry: req.once ? false : undefined,
   }));
   if (req.verification) {
     await assertRequestState(env.profile.baseUrl, auth, req.verification, "verification");

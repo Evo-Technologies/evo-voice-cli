@@ -16,6 +16,7 @@ import { buildEnvCommand } from "./commands/env.js";
 import { buildFileCommand } from "./commands/file.js";
 import { buildFlowCommand } from "./commands/flow.js";
 import { buildIntegrationCommand } from "./commands/integration.js";
+import { buildPortingCommand } from "./commands/porting.js";
 import { buildReportCommand } from "./commands/report.js";
 import { buildSessionCommand } from "./commands/session.js";
 import { buildSysCommand } from "./commands/sys.js";
@@ -50,6 +51,7 @@ function buildProgram(): Command {
   program.addCommand(buildCustomerCommand());
   program.addCommand(buildFlowCommand());
   program.addCommand(buildComplianceCommand());
+  program.addCommand(buildPortingCommand());
   program.addCommand(buildFileCommand());
   program.addCommand(buildAiSessionCommand());
   program.addCommand(buildReportCommand());

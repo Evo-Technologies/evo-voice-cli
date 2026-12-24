@@ -150,7 +150,7 @@ export function buildFileCommand(): Command {
   return root;
 }
 
-function multipartBody(
+export function multipartBody(
   filePath: string,
   fields: Record<string, string>,
   remoteName?: string,
@@ -210,7 +210,7 @@ function inferContentType(fileName: string): string {
   } as Record<string, string>)[extension] ?? "application/octet-stream";
 }
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;

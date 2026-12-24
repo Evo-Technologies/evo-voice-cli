@@ -73,6 +73,7 @@ export function buildConfirmCommand(): Command {
         auth: prof.auth,
         query: pending.query as Record<string, string | number | boolean | string[] | undefined> | undefined,
         body: pending.body,
+        retry: pending.once ? false : undefined,
       }));
 
       if (pending.verification) {

@@ -332,6 +332,24 @@ evov compliance quote [--no-ein] [--public-company] [--daily-segments <n>] [--us
 - **`filing submit` is the one step that isn't taken back.** It accepts the application's fees for the customer and files it with Twilio: the fees aren't refunded and what's filed stays filed. Body: `{acceptFees: true, acceptedByName, priceTableVersion}`, with the full name of the person accepting the fees and the `priceTableVersion` that `filing validate` quotes (the server refuses a version that's out of date, and an application with errors). Run `filing validate` first and show the person its fees. On production it goes through the confirmation gate like every write, and its summary names who accepts; on staging it needs `--force`.
 - What follows a submitted application isn't a command: cancelling, resuming, resubmitting, withdrawing a campaign and assigning an imported registration are done in the dashboard (Compliance → Applications). They remain reachable through `evov api` for an operator who means it.
 
+## porting
+
+Numbers ported in through the account's own Twilio account. US local and mobile numbers only: not toll-free, not fax.
+
+```bash
+evov porting portability --phone-number +15551234567 [--phone-number ...]   # files nothing
+evov porting document upload bill.pdf                # the losing carrier's bill; its id goes in documentIds
+evov porting request create -f body.json             # files the port with Twilio (--force on staging)
+evov porting request list [--status <s>] [--created-after <date>] [--created-before <date>]
+evov porting request get <KW...>                     # status, port date, each number's status and rejection
+```
+
+- `request create` body: `{phoneNumbers: [{phoneNumber, pin}], customerType: "Business"|"Individual", customerName, accountNumber, accountTelephoneNumber, address: {street, street2, city, state, zip}, authorizedRepresentative, authorizedRepresentativeEmail, targetDate, documentIds}`. The target date is at least 7 days away.
+- Twilio emails the authorized representative its own letter to sign, within 30 days.
+- It is sent once. On a server error (exit 8) or a timeout the port may have been filed all the same: look with `request list` before trying again.
+- Account numbers come back masked and PINs never do.
+- Cancelling isn't a command: Twilio's console, or `evov api DELETE`.
+
 ## api
 
 ```

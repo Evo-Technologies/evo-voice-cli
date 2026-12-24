@@ -282,7 +282,7 @@ If any phase-1 summary surfaces something unexpected (wrong account, weirder-tha
 
 ## Full API command surface
 
-First-class groups exist for `account`, `session`, `endpoint`, `customer`, `flow`, `compliance` (the Compliance Center: 10DLC and the other registrations, from a draft to submitting it), `file`, `ai-session`, `report`, `integration`, and `sys`. Discover exact current operations and flags before an unfamiliar task:
+First-class groups exist for `account`, `session`, `endpoint`, `customer`, `flow`, `compliance` (the Compliance Center: 10DLC and the other registrations, from a draft to submitting it), `porting` (numbers ported in through Twilio), `file`, `ai-session`, `report`, `integration`, and `sys`. Discover exact current operations and flags before an unfamiliar task:
 
 ```bash
 evov schema --json
